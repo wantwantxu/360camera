@@ -40,7 +40,7 @@ class PanoSessionState {
     this.pitch = 0,
     this.roll = 0,
     this.fov = PanoConstants.defaultFov,
-    this.gyroEnabled = false,
+    this.gyroEnabled = true,
     this.autoLockEnabled = true,
     this.lockedTargetId,
     this.lockProgress = 0,
@@ -187,16 +187,15 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
   final stitcher = StitchProjector();
 
   CameraController? cameraController;
-  StreamSubscription<MagnetometerEvent>? _magSub;
+  StreamSubscription<GyroscopeEvent>? _gyroSub;
   StreamSubscription<AccelerometerEvent>? _accSub;
   Timer? _tick;
   Timer? _toastTimer;
   Timer? _flashTimer;
   DateTime? _lockStart;
   String? _aligningId;
-  double? _magYawOffset;
+  DateTime? _lastGyroTs;
   AccelerometerEvent? _lastAcc;
-  MagnetometerEvent? _lastMag;
   bool _userDragging = false;
 
   Future<void> _init() async {
@@ -217,6 +216,8 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
       previewBytes: preview,
     );
     _tick = Timer.periodic(const Duration(milliseconds: 33), (_) => _onTick());
+    // Capture points are world-fixed; phone attitude drives the reticle.
+    _startSensors();
     await initCamera();
   }
 
@@ -299,10 +300,11 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     state = state.copyWith(gyroEnabled: next);
     if (next) {
       _startSensors();
-      showToast('已启用手机陀螺仪云台');
+      _recalibrateAttitude(keepYaw: true);
+      showToast('点位已锚定，请移动手机对准');
     } else {
-      _stopSensors();
-      showToast('已切换为虚拟云台（拖拽）');
+      if (!state.previewGyroEnabled) _stopSensors();
+      showToast('已切换为虚拟云台（拖拽对准）');
     }
   }
 
@@ -316,62 +318,80 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     _aligningId = null;
   }
 
+  bool get _sensorsWanted => state.gyroEnabled || state.previewGyroEnabled;
+
   void _startSensors() {
-    _magSub?.cancel();
+    _gyroSub?.cancel();
     _accSub?.cancel();
-    _magSub = magnetometerEventStream().listen((e) {
-      _lastMag = e;
-      _updateAttitudeFromSensors();
-    });
-    _accSub = accelerometerEventStream().listen((e) {
+    _lastGyroTs = null;
+    _accSub = accelerometerEventStream(
+      samplingPeriod: SensorInterval.gameInterval,
+    ).listen((e) {
       _lastAcc = e;
-      _updateAttitudeFromSensors();
+      // Seed pitch/roll before first gyro sample.
+      if (_lastGyroTs == null && _sensorsWanted) {
+        _applyGravityAttitude(blend: 1);
+      }
     });
+    _gyroSub = gyroscopeEventStream(
+      samplingPeriod: SensorInterval.gameInterval,
+    ).listen(_onGyro);
   }
 
   void _stopSensors() {
-    _magSub?.cancel();
+    _gyroSub?.cancel();
     _accSub?.cancel();
-    _magSub = null;
+    _gyroSub = null;
     _accSub = null;
+    _lastGyroTs = null;
   }
 
-  void _updateAttitudeFromSensors() {
-    if (!state.gyroEnabled && !state.previewGyroEnabled) return;
-    if (_userDragging) return;
+  /// World-frame capture points stay fixed; only phone attitude updates.
+  void _onGyro(GyroscopeEvent e) {
+    if (!_sensorsWanted) return;
+
+    final prev = _lastGyroTs;
+    _lastGyroTs = e.timestamp;
+    if (prev == null) return;
+    final dt = e.timestamp.difference(prev).inMicroseconds / 1e6;
+    if (dt <= 0 || dt > 0.25) return;
+
+    // Portrait + rear camera: pan ≈ −Y, tilt ≈ +X (device coords).
+    final yaw = normalizeDeg360(state.yaw + (-radToDeg(e.y) * dt));
+    final pitch = clampPitch(state.pitch + (radToDeg(e.x) * dt));
+    final roll = state.roll + (radToDeg(e.z) * dt);
+
+    state = state.copyWith(yaw: yaw, pitch: pitch, roll: roll);
+    _applyGravityAttitude(blend: 0.12);
+  }
+
+  void _applyGravityAttitude({required double blend}) {
     final acc = _lastAcc;
-    final mag = _lastMag;
     if (acc == null) return;
-
-    final pitch = radToDeg(math.atan2(-acc.y, math.sqrt(acc.x * acc.x + acc.z * acc.z)));
-    final roll = radToDeg(math.atan2(acc.x, acc.z));
-
-    double yaw = state.yaw;
-    if (mag != null) {
-      final mx = mag.x;
-      final my = mag.y;
-      final mz = mag.z;
-      // Tilt-compensated heading (approx).
-      final rollRad = degToRad(roll);
-      final pitchRad = degToRad(pitch);
-      final xh = mx * math.cos(pitchRad) + mz * math.sin(pitchRad);
-      final yh = mx * math.sin(rollRad) * math.sin(pitchRad) +
-          my * math.cos(rollRad) -
-          mz * math.sin(rollRad) * math.cos(pitchRad);
-      var heading = radToDeg(math.atan2(-yh, xh));
-      heading = normalizeDeg360(heading);
-      _magYawOffset ??= normalizeDeg360(state.yaw - heading);
-      yaw = normalizeDeg360(heading + (_magYawOffset ?? 0));
-    }
-
+    final accPitch =
+        radToDeg(math.atan2(-acc.y, math.sqrt(acc.x * acc.x + acc.z * acc.z)));
+    final accRoll = radToDeg(math.atan2(acc.x, acc.z));
+    final t = blend.clamp(0.0, 1.0);
     state = state.copyWith(
-      yaw: yaw,
-      pitch: clampPitch(pitch),
-      roll: roll,
+      pitch: clampPitch(state.pitch * (1 - t) + accPitch * t),
+      roll: state.roll * (1 - t) + accRoll * t,
     );
   }
 
-  void beginDrag() => _userDragging = true;
+  void _recalibrateAttitude({bool keepYaw = false}) {
+    _lastGyroTs = null;
+    if (!keepYaw) {
+      state = state.copyWith(yaw: 0);
+    }
+    _applyGravityAttitude(blend: 1);
+  }
+
+  void beginDrag() {
+    // Only virtual gimbal uses drag; do not freeze world-locked gyro tracking.
+    if (state.gyroEnabled || state.previewGyroEnabled) return;
+    _userDragging = true;
+  }
+
   void endDrag() => _userDragging = false;
 
   void nudgeAttitude({double dYaw = 0, double dPitch = 0}) {
@@ -397,7 +417,9 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     );
     _lockStart = null;
     _aligningId = null;
-    showToast('已重置全部点位');
+    // Re-anchor world so H-01 is straight ahead of the phone.
+    _recalibrateAttitude(keepYaw: false);
+    showToast(state.gyroEnabled ? '已重置 · 移动手机寻找点位' : '已重置全部点位');
   }
 
   CapturePoint? findNearestUncaptured() {
@@ -429,9 +451,9 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
         final dy = normalizeDeg180(nearest.yaw - state.yaw);
         final dp = nearest.pitch - state.pitch;
         final dir = dy.abs() > dp.abs()
-            ? (dy > 0 ? '向右' : '向左')
-            : (dp > 0 ? '向上' : '向下');
-        guide = '$dir ${ang.toStringAsFixed(0)}° 寻找 ${nearest.id}';
+            ? (dy > 0 ? '向右转动手机' : '向左转动手机')
+            : (dp > 0 ? '向上抬起手机' : '向下压低手机');
+        guide = '$dir ${ang.toStringAsFixed(0)}° · ${nearest.id}';
       }
     }
     if (guide != state.nearestGuideText) {
@@ -687,7 +709,7 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     final next = !state.previewGyroEnabled;
     state = state.copyWith(previewGyroEnabled: next);
     if (next) {
-      if (!state.gyroEnabled) _startSensors();
+      _startSensors();
       showToast('体感环顾已开启');
     } else if (!state.gyroEnabled) {
       _stopSensors();
@@ -859,6 +881,17 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     final n = findNearestUncaptured();
     if (n == null) {
       showToast('没有未捕捉点位');
+      return;
+    }
+    // Gyro mode: points stay world-fixed — guide the user to move the phone.
+    if (state.gyroEnabled) {
+      final ang = sphericalAngleDeg(state.yaw, state.pitch, n.yaw, n.pitch);
+      final dy = normalizeDeg180(n.yaw - state.yaw);
+      final dp = n.pitch - state.pitch;
+      final dir = dy.abs() > dp.abs()
+          ? (dy > 0 ? '向右转动手机' : '向左转动手机')
+          : (dp > 0 ? '向上抬起手机' : '向下压低手机');
+      showToast('$dir约 ${ang.toStringAsFixed(0)}° · ${n.id}');
       return;
     }
     state = state.copyWith(yaw: n.yaw, pitch: n.pitch);

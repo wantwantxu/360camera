@@ -56,66 +56,69 @@ class _Viewport extends StatelessWidget {
         state.source == CaptureSource.camera &&
         state.cameraReady &&
         notifier.cameraController != null) {
+      final preview = Stack(
+        fit: StackFit.expand,
+        children: [
+          CameraPreview(notifier.cameraController!),
+          // Dim edges for HUD readability
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Color(0x9909090B), Colors.transparent, Color(0x9909090B)],
+                stops: [0, 0.35, 1],
+              ),
+            ),
+          ),
+        ],
+      );
+      // Gyro on: points stay world-fixed — move the phone, do not drag markers.
+      if (state.gyroEnabled) return preview;
       return GestureDetector(
         onPanStart: (_) => notifier.beginDrag(),
         onPanUpdate: (d) {
-          if (!state.gyroEnabled) {
-            notifier.nudgeAttitude(
-              dYaw: -d.delta.dx * 0.18,
-              dPitch: d.delta.dy * 0.14,
-            );
-          }
+          notifier.nudgeAttitude(
+            dYaw: -d.delta.dx * 0.18,
+            dPitch: d.delta.dy * 0.14,
+          );
         },
         onPanEnd: (_) => notifier.endDrag(),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            CameraPreview(notifier.cameraController!),
-            // Dim edges for HUD readability
-            const DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [Color(0x9909090B), Colors.transparent, Color(0x9909090B)],
-                  stops: [0, 0.35, 1],
-                ),
-              ),
-            ),
-          ],
-        ),
+        child: preview,
       );
     }
 
     if (state.mode == AppMode.capture) {
-      // Procedural / no-camera capture: dark stage + drag gimbal.
+      final stage = Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFF0B1220), Color(0xFF09090B), Color(0xFF101820)],
+          ),
+        ),
+        child: Center(
+          child: Text(
+            state.cameraError ??
+                (state.gyroEnabled
+                    ? '演示源 · ${state.source.label}\n移动手机对准固定点位'
+                    : '演示源 · ${state.source.label}\n拖拽虚拟云台对准点位'),
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: PanoColors.textSecondary, height: 1.5),
+          ),
+        ),
+      );
+      if (state.gyroEnabled) return stage;
       return GestureDetector(
         onPanStart: (_) => notifier.beginDrag(),
         onPanUpdate: (d) {
-          if (!state.gyroEnabled) {
-            notifier.nudgeAttitude(
-              dYaw: -d.delta.dx * 0.18,
-              dPitch: d.delta.dy * 0.14,
-            );
-          }
+          notifier.nudgeAttitude(
+            dYaw: -d.delta.dx * 0.18,
+            dPitch: d.delta.dy * 0.14,
+          );
         },
         onPanEnd: (_) => notifier.endDrag(),
-        child: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [Color(0xFF0B1220), Color(0xFF09090B), Color(0xFF101820)],
-            ),
-          ),
-          child: Center(
-            child: Text(
-              state.cameraError ?? '演示源 · ${state.source.label}\n拖拽或开启陀螺仪对准点位',
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: PanoColors.textSecondary, height: 1.5),
-            ),
-          ),
-        ),
+        child: stage,
       );
     }
 
@@ -320,7 +323,9 @@ class _CaptureOverlays extends StatelessWidget {
         ? '请保持水平'
         : state.lockedTargetId != null
             ? '锁定 ${state.lockedTargetId}'
-            : '寻找点位';
+            : state.gyroEnabled
+                ? '移动手机对准点位'
+                : '拖拽对准点位';
 
     return Stack(
       children: [
@@ -361,7 +366,7 @@ class _CaptureOverlays extends StatelessWidget {
                         ),
                         const SizedBox(width: 6),
                         Text(
-                          state.gyroEnabled ? '陀螺仪云台' : '虚拟云台',
+                          state.gyroEnabled ? '移动手机对准' : '拖拽虚拟云台',
                           style: const TextStyle(color: Color(0xFF67E8F9), fontSize: 11, fontWeight: FontWeight.w600),
                         ),
                       ],
