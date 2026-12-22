@@ -5,7 +5,8 @@ import 'package:image/image.dart' as img;
 
 import '../../core/utils/angle_utils.dart';
 
-/// Attitude-based equirectangular projection stitcher (HTML prototype port).
+/// True inverse-rectilinear spherical projection stitcher with smooth
+/// cosine-weighted accumulation blending and bilinear source sampling.
 class StitchProjector {
   StitchProjector({
     this.width = 2048,
@@ -17,104 +18,164 @@ class StitchProjector {
   final int width;
   final int height;
   late img.Image buffer;
+  late Float32List _accumR;
+  late Float32List _accumG;
+  late Float32List _accumB;
+  late Float32List _accumW;
 
   void reset() {
     buffer = img.Image(width: width, height: height, numChannels: 4);
+    final total = width * height;
+    _accumR = Float32List(total);
+    _accumG = Float32List(total);
+    _accumB = Float32List(total);
+    _accumW = Float32List(total);
     for (var y = 0; y < height; y++) {
-      final t = y / (height - 1);
-      final r = (9 + (24 - 9) * (t < 0.5 ? t * 2 : 1)).round();
-      final g = (13 + (24 - 13) * (t < 0.5 ? t * 2 : (1 - (t - 0.5) * 2))).round();
-      final b = (22 + (27 - 22) * (0.5 - (t - 0.5).abs()) * 2).round();
+      final t = y / math.max(height - 1, 1);
+      final r = (10 + (26 - 10) * (1 - (t - 0.5).abs() * 2)).round().clamp(0, 40);
+      final g = (14 + (28 - 14) * (1 - (t - 0.5).abs() * 2)).round().clamp(0, 42);
+      final b = (22 + (36 - 22) * (1 - (t - 0.5).abs() * 2)).round().clamp(0, 48);
       for (var x = 0; x < width; x++) {
-        buffer.setPixelRgba(x, y, r.clamp(0, 40), g.clamp(0, 40), b.clamp(0, 45), 255);
+        buffer.setPixelRgba(x, y, r, g, b, 255);
       }
     }
   }
 
+  /// Projects a perspective camera frame onto the equirectangular sphere
+  /// centered at ([yawDeg], [pitchDeg]) with optional [rollDeg].
+  ///
+  /// Uses the same convention as the viewer shader:
+  /// - `yaw = 0°` -> `u = 0` seam, `yaw = 180°` -> `u = 0.5` center.
+  /// - `pitch = +90°` -> `v = 0` zenith, `pitch = -90°` -> `v = 1` nadir.
   void projectFrame(
     img.Image source, {
     required double yawDeg,
     required double pitchDeg,
+    double rollDeg = 0,
+    double verticalFovDeg = 62.0,
   }) {
-    final u = normalizeDeg360(yawDeg) / 360.0;
-    final v = (90.0 - pitchDeg) / 180.0;
-    final cx = u * width;
-    final cy = v * height;
+    if (source.width <= 1 || source.height <= 1) return;
 
-    final latScale = 1 / math.max(0.45, math.cos(degToRad(pitchDeg)));
-    final patchW = ((width / 5.2) * latScale).round().clamp(32, width);
-    final patchH = (height / 2.6).round().clamp(32, height);
+    final aspect = source.width / source.height;
+    final halfV = math.tan(degToRad(verticalFovDeg.clamp(25.0, 110.0)) * 0.5);
+    final halfH = halfV * aspect;
 
-    final patch = img.copyResize(
-      source,
-      width: patchW,
-      height: patchH,
-      interpolation: img.Interpolation.linear,
-    );
+    final yawRad = degToRad(yawDeg);
+    final pitchRad = degToRad(pitchDeg);
+    final rollRad = degToRad(rollDeg);
 
-    final feathered = _applyRadialFeather(patch);
+    final cy = math.cos(yawRad);
+    final sy = math.sin(yawRad);
+    final cp = math.cos(pitchRad);
+    final sp = math.sin(pitchRad);
+    final cr = math.cos(rollRad);
+    final sr = math.sin(rollRad);
 
-    for (final offsetX in [-width.toDouble(), 0.0, width.toDouble()]) {
-      final drawX = (cx - patchW / 2 + offsetX).round();
-      final drawY = (cy - patchH / 2).round();
-      if (drawX + patchW <= 0 || drawX >= width) continue;
-      _blendOnto(feathered, drawX, drawY);
-    }
-  }
+    // Camera center unit direction in world space (for tight bounding box & cone cull).
+    final centerZ = cp * cy;
+    final centerX = cp * sy;
+    final centerY = sp;
+    final maxHalfDiag = math.atan(math.sqrt(halfH * halfH + halfV * halfV));
+    final minCos = math.cos(maxHalfDiag + 0.04);
 
-  img.Image _applyRadialFeather(img.Image patch) {
-    final out = img.Image(width: patch.width, height: patch.height, numChannels: 4);
-    final cx = patch.width / 2;
-    final cy = patch.height / 2;
-    final inner = patch.width * 0.25;
-    final outer = patch.width * 0.52;
+    // Tight vertical row range on the equirectangular buffer.
+    final vCenter = 0.5 - pitchDeg / 180.0;
+    final vRadius = (radToDeg(maxHalfDiag) / 180.0) + 0.02;
+    final yStart = ((vCenter - vRadius) * height).floor().clamp(0, height - 1);
+    final yEnd = ((vCenter + vRadius) * height).ceil().clamp(0, height - 1);
 
-    for (var y = 0; y < patch.height; y++) {
-      for (var x = 0; x < patch.width; x++) {
-        final px = patch.getPixel(x, y);
-        final dx = x - cx;
-        final dy = y - cy;
-        final dist = math.sqrt(dx * dx + dy * dy);
-        double alpha;
-        if (dist <= inner) {
-          alpha = 1;
-        } else if (dist >= outer) {
-          alpha = 0;
-        } else {
-          alpha = 1 - (dist - inner) / (outer - inner);
-        }
-        final a = (px.a * alpha).round().clamp(0, 255);
-        out.setPixelRgba(x, y, px.r.toInt(), px.g.toInt(), px.b.toInt(), a);
-      }
-    }
-    return out;
-  }
+    final srcW = source.width;
+    final srcH = source.height;
+    final invW = 1.0 / width;
+    final invH = 1.0 / height;
 
-  void _blendOnto(img.Image src, int ox, int oy) {
-    for (var y = 0; y < src.height; y++) {
-      final dy = oy + y;
-      if (dy < 0 || dy >= height) continue;
-      for (var x = 0; x < src.width; x++) {
-        final dx = ox + x;
-        if (dx < 0 || dx >= width) continue;
-        final s = src.getPixel(x, y);
-        final a = s.a / 255.0;
-        if (a <= 0) continue;
-        final d = buffer.getPixel(dx, dy);
-        final inv = 1 - a;
+    for (var y = yStart; y <= yEnd; y++) {
+      final v = (y + 0.5) * invH;
+      final phi = (0.5 - v) * math.pi;
+      final cosPhi = math.cos(phi);
+      final sinPhi = math.sin(phi);
+
+      for (var x = 0; x < width; x++) {
+        final u = (x + 0.5) * invW;
+        final theta = u * 2.0 * math.pi;
+        final wx = cosPhi * math.sin(theta);
+        final wy = sinPhi;
+        final wz = cosPhi * math.cos(theta);
+
+        // Quick dot-product cone cull against camera optical axis.
+        if (wx * centerX + wy * centerY + wz * centerZ < minCos) continue;
+
+        // Inverse yaw (world -> yaw-aligned)
+        final rx = wx * cy - wz * sy;
+        final rz1 = wx * sy + wz * cy;
+        final ry1 = wy;
+
+        // Inverse pitch (yaw-aligned -> camera-aligned)
+        final camY = ry1 * cp - rz1 * sp;
+        final camZ = ry1 * sp + rz1 * cp;
+        if (camZ <= 0.001) continue;
+
+        // Inverse roll
+        final finalX = rx * cr + camY * sr;
+        final finalY = -rx * sr + camY * cr;
+
+        // Project onto normalized image plane [-1, 1]
+        final nx = (finalX / camZ) / halfH;
+        final ny = -(finalY / camZ) / halfV;
+        if (nx.abs() >= 1.0 || ny.abs() >= 1.0) continue;
+
+        // Smooth raised-cosine edge feathering so seams disappear cleanly.
+        final wxEdge = 1.0 - nx * nx;
+        final wyEdge = 1.0 - ny * ny;
+        final weight = (wxEdge * wxEdge) * (wyEdge * wyEdge);
+        if (weight <= 0.0005) continue;
+
+        // Bilinear sample from source camera frame.
+        final sx = ((nx * 0.5 + 0.5) * (srcW - 1)).clamp(0.0, (srcW - 1).toDouble());
+        final syF = ((ny * 0.5 + 0.5) * (srcH - 1)).clamp(0.0, (srcH - 1).toDouble());
+        final x0 = sx.floor();
+        final y0 = syF.floor();
+        final x1 = math.min(x0 + 1, srcW - 1);
+        final y1 = math.min(y0 + 1, srcH - 1);
+        final tx = sx - x0;
+        final ty = syF - y0;
+
+        final p00 = source.getPixel(x0, y0);
+        final p10 = source.getPixel(x1, y0);
+        final p01 = source.getPixel(x0, y1);
+        final p11 = source.getPixel(x1, y1);
+
+        final rTop = p00.r + (p10.r - p00.r) * tx;
+        final gTop = p00.g + (p10.g - p00.g) * tx;
+        final bTop = p00.b + (p10.b - p00.b) * tx;
+        final rBot = p01.r + (p11.r - p01.r) * tx;
+        final gBot = p01.g + (p11.g - p01.g) * tx;
+        final bBot = p01.b + (p11.b - p01.b) * tx;
+
+        final r = rTop + (rBot - rTop) * ty;
+        final g = gTop + (gBot - gTop) * ty;
+        final b = bTop + (bBot - bTop) * ty;
+
+        final idx = y * width + x;
+        _accumR[idx] += r * weight;
+        _accumG[idx] += g * weight;
+        _accumB[idx] += b * weight;
+        _accumW[idx] += weight;
+
+        final totalW = _accumW[idx];
         buffer.setPixelRgba(
-          dx,
-          dy,
-          (s.r * a + d.r * inv).round(),
-          (s.g * a + d.g * inv).round(),
-          (s.b * a + d.b * inv).round(),
+          x,
+          y,
+          (_accumR[idx] / totalW).round().clamp(0, 255),
+          (_accumG[idx] / totalW).round().clamp(0, 255),
+          (_accumB[idx] / totalW).round().clamp(0, 255),
           255,
         );
       }
     }
   }
 
-  Uint8List encodeJpeg({int quality = 90}) =>
+  Uint8List encodeJpeg({int quality = 92}) =>
       Uint8List.fromList(img.encodeJpg(buffer, quality: quality));
 
   Uint8List encodePng() => Uint8List.fromList(img.encodePng(buffer));

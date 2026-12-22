@@ -14,6 +14,9 @@ import '../gallery/gallery_sheet.dart';
 import '../preview/color_filters.dart';
 import '../preview/pano_sphere_view.dart';
 import '../session/pano_session.dart';
+import '../tour/widgets/tour_dollhouse_view.dart';
+import '../tour/widgets/tour_sheets.dart';
+import '../tour/widgets/vr_hotspots_overlay.dart';
 import '../../widgets/glass.dart';
 
 class HomePage extends ConsumerWidget {
@@ -29,10 +32,54 @@ class HomePage extends ConsumerWidget {
         fit: StackFit.expand,
         children: [
           _Viewport(state: state, notifier: notifier),
-          if (state.mode == AppMode.capture) _CaptureOverlays(state: state, notifier: notifier),
-          if (state.mode == AppMode.preview) _PreviewOverlays(state: state, notifier: notifier),
-          _TopHeader(state: state, notifier: notifier),
-          _BottomDock(state: state, notifier: notifier),
+          if (state.mode == AppMode.preview &&
+              state.tour != null &&
+              state.activeRoom != null)
+            VrHotspotsOverlay(
+              hotspots: state.activeRoom!.hotspots,
+              tour: state.tour!,
+              yaw: state.yaw,
+              pitch: state.pitch,
+              fov: state.fov,
+              projectionView: state.projectionView,
+              editMode: state.hotspotEditMode,
+              onTapHotspot: (hs) {
+                final target = state.tour?.findRoom(hs.targetRoomId);
+                if (target != null) {
+                  notifier.openRoom(target, viaHotspot: hs);
+                }
+              },
+              onDeleteHotspot: (hs) => notifier.deleteHotspot(hs.id),
+            ),
+          if (state.mode == AppMode.capture)
+            _CaptureOverlays(state: state, notifier: notifier),
+          if (state.mode == AppMode.preview && !state.dollhouseOpen)
+            IgnorePointer(
+              ignoring: !state.previewHudVisible,
+              child: AnimatedOpacity(
+                opacity: state.previewHudVisible ? 1 : 0,
+                duration: const Duration(milliseconds: 220),
+                child: _PreviewOverlays(state: state, notifier: notifier),
+              ),
+            ),
+          if ((state.mode == AppMode.capture || state.previewHudVisible) &&
+              !state.dollhouseOpen)
+            _TopHeader(state: state, notifier: notifier),
+          if ((state.mode == AppMode.capture || state.previewHudVisible) &&
+              !state.dollhouseOpen)
+            _BottomDock(state: state, notifier: notifier),
+          if (state.mode == AppMode.preview &&
+              state.dollhouseOpen &&
+              state.tour != null)
+            TourDollhouseView(
+              tour: state.tour!,
+              activeRoomId: state.activeRoomId,
+              cameraYaw: state.yaw,
+              cameraFov: state.fov,
+              onSelectRoom: (room) => notifier.openRoom(room),
+              onAddRoom: () => openAddRoomSheet(context, ref),
+              onClose: notifier.closeDollhouse,
+            ),
           if (state.flash)
             const IgnorePointer(
               child: ColoredBox(color: Color(0xCCFFFFFF)),
@@ -128,8 +175,10 @@ class _Viewport extends StatelessWidget {
       lat: state.pitch,
       fov: state.fov,
       view: state.projectionView,
+      filterId: state.filter,
       colorFilter: flutterColorFilter(state.filter),
       interactive: true,
+      onTap: notifier.togglePreviewHud,
       onDragStart: notifier.beginDrag,
       onDragEnd: notifier.endDrag,
       onAttitudeChanged: (delta) => notifier.nudgeAttitude(
@@ -210,23 +259,24 @@ class _TopHeader extends ConsumerWidget {
                 ),
               ),
               const Spacer(),
-              Flexible(
-                child: GlassPill(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Row(
-                      children: [
-                        _telem('Y', formatYawDeg(state.yaw), PanoColors.amber),
-                        _sep(),
-                        _telem('P', formatSignedDeg(state.pitch), PanoColors.cyan),
-                        _sep(),
-                        _telem('R', formatSignedDeg(state.roll), PanoColors.emerald),
-                      ],
+              if (state.mode == AppMode.capture)
+                Flexible(
+                  child: GlassPill(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Row(
+                        children: [
+                          _telem('Y', formatYawDeg(state.yaw), PanoColors.amber),
+                          _sep(),
+                          _telem('P', formatSignedDeg(state.pitch), PanoColors.cyan),
+                          _sep(),
+                          _telem('R', formatSignedDeg(state.roll), PanoColors.emerald),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
               const SizedBox(width: 6),
               GlassPill(
                 onTap: () => notifier.importLocalImage(),
@@ -480,96 +530,374 @@ class _CaptureOverlays extends StatelessWidget {
   }
 }
 
-class _PreviewOverlays extends StatelessWidget {
+class _PreviewOverlays extends ConsumerStatefulWidget {
   const _PreviewOverlays({required this.state, required this.notifier});
   final PanoSessionState state;
   final PanoSessionNotifier notifier;
 
   @override
+  ConsumerState<_PreviewOverlays> createState() => _PreviewOverlaysState();
+}
+
+class _PreviewOverlaysState extends ConsumerState<_PreviewOverlays> {
+  final ScrollController _sceneScrollCtrl = ScrollController();
+
+  @override
+  void dispose() {
+    _sceneScrollCtrl.dispose();
+    super.dispose();
+  }
+
+  void _scrollScenes(double delta) {
+    if (!_sceneScrollCtrl.hasClients) return;
+    final next = (_sceneScrollCtrl.offset + delta)
+        .clamp(0.0, _sceneScrollCtrl.position.maxScrollExtent);
+    _sceneScrollCtrl.animateTo(
+      next,
+      duration: const Duration(milliseconds: 260),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final state = widget.state;
+    final notifier = widget.notifier;
+    const demoScenes = [
+      CaptureSource.sunset,
+      CaptureSource.cyberpunk,
+      CaptureSource.starry,
+    ];
+
     return Stack(
       children: [
-        Positioned(
-          top: MediaQuery.paddingOf(context).top + 64,
-          left: 12,
-          right: 12,
-          child: GlassPill(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  _tool(
-                    '标准视角',
-                    state.projectionView == ProjectionView.normal,
-                    () => notifier.setProjectionView(ProjectionView.normal),
-                  ),
-                  _tool(
-                    '小行星',
-                    state.projectionView == ProjectionView.planet,
-                    () => notifier.setProjectionView(ProjectionView.planet),
-                  ),
-                  _tool('自动巡航', state.autoRotate, notifier.toggleAutoRotate),
-                  _tool('体感环顾', state.previewGyroEnabled, notifier.togglePreviewGyro),
-                  const SizedBox(width: 8),
-                  Text(
-                    'FOV ${state.fov.toStringAsFixed(0)}°',
-                    style: const TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 11,
-                      color: PanoColors.textSecondary,
-                    ),
-                  ),
-                ],
+        // Subtle bottom gradient scrim (inspired by vr.fang.com .info_bottom)
+        const Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: 220,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Colors.transparent,
+                    Color(0x9909090B),
+                    Color(0xD909090B),
+                  ],
+                  stops: [0.0, 0.52, 1.0],
+                ),
               ),
             ),
           ),
         ),
+        // Top-left floating scene title + view controls + top-right 3D minimap
         Positioned(
+          top: MediaQuery.paddingOf(context).top + 56,
           left: 12,
           right: 12,
-          bottom: 118,
-          child: GlassPill(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  for (final f in ColorFilterId.values)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: GestureDetector(
-                        onTap: () => notifier.setFilter(f),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                          decoration: BoxDecoration(
-                            color: state.filter == f ? PanoColors.amber : Colors.transparent,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            f.label,
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: state.filter == f ? PanoColors.bgBase : PanoColors.textSecondary,
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(
+                              child: GlassPill(
+                                color: const Color(0xCC121216),
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      width: 6,
+                                      height: 6,
+                                      decoration: const BoxDecoration(
+                                        color: PanoColors.emerald,
+                                        shape: BoxShape.circle,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 7),
+                                    Flexible(
+                                      child: Text(
+                                        state.activeSceneTitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      '${state.activePreviewWidth}×${state.activePreviewHeight}',
+                                      style: const TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 10,
+                                        color: PanoColors.textSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            GlassPill(
+                              onTap: notifier.resetPreviewView,
+                              color: const Color(0xCC121216),
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                              child: const Icon(
+                                Icons.center_focus_strong,
+                                size: 14,
+                                color: PanoColors.textPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        GlassPill(
+                          color: const Color(0xB8121216),
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                _tool(
+                                  '标准视角',
+                                  state.projectionView == ProjectionView.normal,
+                                  () => notifier.setProjectionView(ProjectionView.normal),
+                                ),
+                                _tool(
+                                  '小行星',
+                                  state.projectionView == ProjectionView.planet,
+                                  () => notifier.setProjectionView(ProjectionView.planet),
+                                ),
+                                _tool(
+                                  '3D户型',
+                                  state.dollhouseOpen,
+                                  notifier.toggleDollhouse,
+                                ),
+                                _tool('自动巡航', state.autoRotate, notifier.toggleAutoRotate),
+                                _tool('体感', state.previewGyroEnabled, notifier.togglePreviewGyro),
+                                _tool(
+                                  state.hotspotEditMode ? '退出编辑' : '编辑热点',
+                                  state.hotspotEditMode,
+                                  notifier.toggleHotspotEditMode,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '${state.fov.toStringAsFixed(0)}°',
+                                  style: const TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 10,
+                                    color: PanoColors.textSecondary,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ),
-                      ),
+                      ],
                     ),
+                  ),
+                  if (state.tour != null) ...[
+                    const SizedBox(width: 8),
+                    TourMiniFloorplan(
+                      tour: state.tour!,
+                      activeRoomId: state.activeRoomId,
+                      cameraYaw: state.yaw,
+                      cameraFov: state.fov,
+                      onTap: notifier.toggleDollhouse,
+                    ),
+                  ],
                 ],
               ),
-            ),
+              if (state.hotspotEditMode) ...[
+                const SizedBox(height: 8),
+                GlassPill(
+                  onTap: () => openAddHotspotSheet(context, ref),
+                  color: PanoColors.amber,
+                  borderColor: PanoColors.amber,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.add_location_alt, size: 15, color: PanoColors.bgBase),
+                      SizedBox(width: 5),
+                      Text(
+                        '在此视角放置跳转热点',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                          color: PanoColors.bgBase,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        // Bottom scene switcher (inspired by vr.fang.com .img_listinfo with thumbnails & white border)
+        Positioned(
+          left: 12,
+          right: 12,
+          bottom: 112 + MediaQuery.paddingOf(context).bottom,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // Filter pills
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: GlassPill(
+                  color: const Color(0xB8121216),
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (final f in ColorFilterId.values)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 4),
+                          child: _tool(f.label, state.filter == f, () => notifier.setFilter(f)),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              // Scene switcher bar with < > arrows and crisp active white border
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xC8141418),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                ),
+                child: Row(
+                  children: [
+                    _arrowBtn(Icons.chevron_left, () => _scrollScenes(-180)),
+                    Expanded(
+                      child: SizedBox(
+                        height: 46,
+                        child: ListView(
+                          controller: _sceneScrollCtrl,
+                          scrollDirection: Axis.horizontal,
+                          children: [
+                            if (state.tour != null)
+                              for (final room in state.tour!.rooms)
+                                _SceneThumbCard(
+                                  label: room.name,
+                                  active: state.activeRoomId == room.id,
+                                  thumbPath: room.workId == null
+                                      ? null
+                                      : state.gallery
+                                          .where((w) => w.id == room.workId)
+                                          .map((w) => w.thumbPath)
+                                          .firstOrNull,
+                                  accentColors: room.workId == null
+                                      ? _demoGradient(room.demoSource)
+                                      : null,
+                                  onTap: () => notifier.openRoom(room),
+                                ),
+                            if (state.tour == null) ...[
+                              for (final work in state.gallery)
+                                _SceneThumbCard(
+                                  label: work.title,
+                                  active: state.activeWorkId == work.id,
+                                  thumbPath: work.thumbPath,
+                                  accentColors: null,
+                                  onTap: () => notifier.loadWork(work.id),
+                                ),
+                              for (final preset in demoScenes)
+                                _SceneThumbCard(
+                                  label: preset.label,
+                                  active: state.activeWorkId == null &&
+                                      state.activeDemoSource == preset,
+                                  thumbPath: null,
+                                  accentColors: _demoGradient(preset),
+                                  onTap: () => notifier.loadDemoScene(preset),
+                                ),
+                            ],
+                            GestureDetector(
+                              onTap: () => openAddRoomSheet(context, ref),
+                              child: Container(
+                                width: 64,
+                                margin: const EdgeInsets.symmetric(horizontal: 4),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(
+                                    color: PanoColors.amber.withValues(alpha: 0.6),
+                                  ),
+                                  color: PanoColors.amber.withValues(alpha: 0.14),
+                                ),
+                                child: const Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Icon(Icons.add, size: 16, color: PanoColors.amber),
+                                    Text(
+                                      '房间',
+                                      style: TextStyle(
+                                        fontSize: 9,
+                                        fontWeight: FontWeight.w700,
+                                        color: PanoColors.amber,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    _arrowBtn(Icons.chevron_right, () => _scrollScenes(180)),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
       ],
     );
   }
 
+  Widget _arrowBtn(IconData icon, VoidCallback onTap) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.all(4),
+        child: Icon(icon, size: 20, color: Colors.white70),
+      ),
+    );
+  }
+
+  List<Color> _demoGradient(CaptureSource preset) {
+    return switch (preset) {
+      CaptureSource.cyberpunk => const [Color(0xFF2E1065), Color(0xFFEC4899), Color(0xFF06B6D4)],
+      CaptureSource.starry => const [Color(0xFF020617), Color(0xFF1E3A8A), Color(0xFF93C5FD)],
+      _ => const [Color(0xFF1E1B4B), Color(0xFFF97316), Color(0xFF0C4A6E)],
+    };
+  }
+
   Widget _tool(String label, bool active, VoidCallback onTap) {
     return Padding(
-      padding: const EdgeInsets.only(right: 6),
+      padding: const EdgeInsets.only(right: 5),
       child: GestureDetector(
         onTap: onTap,
-        child: Container(
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
           decoration: BoxDecoration(
             color: active ? PanoColors.amber : Colors.transparent,
@@ -581,6 +909,76 @@ class _PreviewOverlays extends StatelessWidget {
               fontSize: 11,
               fontWeight: FontWeight.w700,
               color: active ? PanoColors.bgBase : PanoColors.textSecondary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SceneThumbCard extends StatelessWidget {
+  const _SceneThumbCard({
+    required this.label,
+    required this.active,
+    required this.thumbPath,
+    required this.accentColors,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool active;
+  final String? thumbPath;
+  final List<Color>? accentColors;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        width: 82,
+        margin: const EdgeInsets.symmetric(horizontal: 4),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(
+            color: active ? Colors.white : Colors.white.withValues(alpha: 0.16),
+            width: active ? 2.0 : 1.0,
+          ),
+          gradient: accentColors != null
+              ? LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: accentColors!,
+                )
+              : null,
+          image: thumbPath != null
+              ? DecorationImage(
+                  image: FileImage(File(thumbPath!)),
+                  fit: BoxFit.cover,
+                )
+              : null,
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Container(
+          alignment: Alignment.bottomCenter,
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Colors.transparent, Color(0xCC000000)],
+            ),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: active ? FontWeight.w800 : FontWeight.w600,
+              color: Colors.white,
             ),
           ),
         ),

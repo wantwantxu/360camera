@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'package:camera/camera.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -17,18 +16,23 @@ import 'package:uuid/uuid.dart';
 import '../../core/constants.dart';
 import '../../core/utils/angle_utils.dart';
 import '../../data/gallery_repository.dart';
+import '../../data/tour_repository.dart';
 import '../../domain/app_enums.dart';
 import '../../domain/capture_matrix.dart';
 import '../../domain/capture_point.dart';
 import '../../domain/export_options.dart';
 import '../../domain/pano_work.dart';
+import '../../domain/vr_tour.dart';
 import '../capture/procedural_pano.dart';
 import '../capture/stitch_projector.dart';
 import '../preview/color_filters.dart';
 
 final panoSessionProvider =
     StateNotifierProvider<PanoSessionNotifier, PanoSessionState>((ref) {
-  return PanoSessionNotifier(ref.watch(galleryRepositoryProvider));
+  return PanoSessionNotifier(
+    ref.watch(galleryRepositoryProvider),
+    ref.watch(tourRepositoryProvider),
+  );
 });
 
 class PanoSessionState {
@@ -47,6 +51,14 @@ class PanoSessionState {
     this.projectionView = ProjectionView.normal,
     this.autoRotate = false,
     this.previewGyroEnabled = false,
+    this.previewHudVisible = true,
+    this.dollhouseOpen = false,
+    this.hotspotEditMode = false,
+    this.tour,
+    this.activeRoomId,
+    this.activeDemoSource = CaptureSource.sunset,
+    this.activePreviewWidth = 2048,
+    this.activePreviewHeight = 1024,
     this.filter = ColorFilterId.none,
     this.gallery = const [],
     this.activeWorkId,
@@ -75,6 +87,14 @@ class PanoSessionState {
   final ProjectionView projectionView;
   final bool autoRotate;
   final bool previewGyroEnabled;
+  final bool previewHudVisible;
+  final bool dollhouseOpen;
+  final bool hotspotEditMode;
+  final VrTour? tour;
+  final String? activeRoomId;
+  final CaptureSource activeDemoSource;
+  final int activePreviewWidth;
+  final int activePreviewHeight;
   final ColorFilterId filter;
   final List<PanoWork> gallery;
   final String? activeWorkId;
@@ -87,6 +107,14 @@ class PanoSessionState {
   final String? toast;
   final ExportOptions exportOptions;
   final String? nearestGuideText;
+
+  VrRoom? get activeRoom => tour?.findRoom(activeRoomId);
+
+  String get activeSceneTitle {
+    final room = activeRoom;
+    if (room != null) return room.name;
+    return activeWork?.title ?? '${activeDemoSource.label} · 演示';
+  }
 
   int get capturedCount => points.where((e) => e.captured).length;
   int get upperCount =>
@@ -120,6 +148,14 @@ class PanoSessionState {
     ProjectionView? projectionView,
     bool? autoRotate,
     bool? previewGyroEnabled,
+    bool? previewHudVisible,
+    bool? dollhouseOpen,
+    bool? hotspotEditMode,
+    Object? tour = _sentinel,
+    Object? activeRoomId = _sentinel,
+    CaptureSource? activeDemoSource,
+    int? activePreviewWidth,
+    int? activePreviewHeight,
     ColorFilterId? filter,
     List<PanoWork>? gallery,
     Object? activeWorkId = _sentinel,
@@ -150,6 +186,16 @@ class PanoSessionState {
       projectionView: projectionView ?? this.projectionView,
       autoRotate: autoRotate ?? this.autoRotate,
       previewGyroEnabled: previewGyroEnabled ?? this.previewGyroEnabled,
+      previewHudVisible: previewHudVisible ?? this.previewHudVisible,
+      dollhouseOpen: dollhouseOpen ?? this.dollhouseOpen,
+      hotspotEditMode: hotspotEditMode ?? this.hotspotEditMode,
+      tour: identical(tour, _sentinel) ? this.tour : tour as VrTour?,
+      activeRoomId: identical(activeRoomId, _sentinel)
+          ? this.activeRoomId
+          : activeRoomId as String?,
+      activeDemoSource: activeDemoSource ?? this.activeDemoSource,
+      activePreviewWidth: activePreviewWidth ?? this.activePreviewWidth,
+      activePreviewHeight: activePreviewHeight ?? this.activePreviewHeight,
       filter: filter ?? this.filter,
       gallery: gallery ?? this.gallery,
       activeWorkId: identical(activeWorkId, _sentinel)
@@ -177,12 +223,13 @@ class PanoSessionState {
 const _sentinel = Object();
 
 class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
-  PanoSessionNotifier(this._galleryRepo)
+  PanoSessionNotifier(this._galleryRepo, this._tourRepo)
       : super(PanoSessionState(points: createStandard14Points())) {
     _init();
   }
 
   final GalleryRepository _galleryRepo;
+  final TourRepository _tourRepo;
   final _uuid = const Uuid();
   final stitcher = StitchProjector();
 
@@ -197,23 +244,39 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
   DateTime? _lastGyroTs;
   AccelerometerEvent? _lastAcc;
   bool _userDragging = false;
+  final Map<CaptureSource, Uint8List> _demoCache = {};
 
   Future<void> _init() async {
     final works = await _galleryRepo.loadAll();
+    final tour = await _tourRepo.loadActiveTour();
+    final firstRoom = tour.rooms.isNotEmpty ? tour.rooms.first : null;
     Uint8List? preview;
     String? activeId;
+    var pW = 2048;
+    var pH = 1024;
     if (works.isNotEmpty) {
       activeId = works.first.id;
+      pW = works.first.width;
+      pH = works.first.height;
       final f = File(works.first.imagePath);
       if (await f.exists()) preview = await f.readAsBytes();
     } else {
-      final procedural = generateProceduralEquirectangular(CaptureSource.sunset);
-      preview = Uint8List.fromList(img.encodeJpg(procedural, quality: 88));
+      final preset = firstRoom?.demoSource ?? CaptureSource.sunset;
+      final generated = await compute(_generateDemoJpeg, preset);
+      _demoCache[preset] = generated;
+      preview = generated;
     }
     state = state.copyWith(
       gallery: works,
+      tour: tour,
+      activeRoomId: firstRoom?.id,
       activeWorkId: activeId,
       previewBytes: preview,
+      activePreviewWidth: pW,
+      activePreviewHeight: pH,
+      yaw: firstRoom?.defaultYaw ?? 180.0,
+      pitch: firstRoom?.defaultPitch ?? 0.0,
+      fov: PanoConstants.defaultFov,
     );
     _tick = Timer.periodic(const Duration(milliseconds: 33), (_) => _onTick());
     // Capture points are world-fixed; phone attitude drives the reticle.
@@ -282,9 +345,22 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
   }
 
   void setMode(AppMode mode) {
-    state = state.copyWith(mode: mode);
     if (mode == AppMode.preview) {
-      state = state.copyWith(autoRotate: false);
+      state = state.copyWith(
+        mode: mode,
+        autoRotate: false,
+        previewHudVisible: true,
+        pitch: clampPitch(state.pitch.clamp(-35.0, 35.0)),
+      );
+      if (!state.previewGyroEnabled) {
+        _lastGyroTs = null;
+      }
+    } else {
+      state = state.copyWith(mode: mode);
+      if (state.gyroEnabled) {
+        _startSensors();
+        _recalibrateAttitude(keepYaw: true);
+      }
     }
   }
 
@@ -318,7 +394,11 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     _aligningId = null;
   }
 
-  bool get _sensorsWanted => state.gyroEnabled || state.previewGyroEnabled;
+  // Only read sensors when the ACTIVE mode explicitly wants gyro tracking!
+  // Previously capture's default gyroEnabled=true kept overwriting preview yaw/pitch.
+  bool get _sensorsWanted =>
+      (state.mode == AppMode.capture && state.gyroEnabled) ||
+      (state.mode == AppMode.preview && state.previewGyroEnabled);
 
   void _startSensors() {
     _gyroSub?.cancel();
@@ -387,12 +467,238 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
   }
 
   void beginDrag() {
-    // Only virtual gimbal uses drag; do not freeze world-locked gyro tracking.
-    if (state.gyroEnabled || state.previewGyroEnabled) return;
+    // Only block drag during world-locked capture gyro; preview drag always works.
+    if (state.mode == AppMode.capture && state.gyroEnabled) return;
     _userDragging = true;
   }
 
   void endDrag() => _userDragging = false;
+
+  void resetPreviewView() {
+    state = state.copyWith(
+      yaw: 180.0,
+      pitch: 0.0,
+      fov: PanoConstants.defaultFov,
+      projectionView: ProjectionView.normal,
+    );
+  }
+
+  void togglePreviewHud() {
+    state = state.copyWith(previewHudVisible: !state.previewHudVisible);
+  }
+
+  void toggleDollhouse() {
+    state = state.copyWith(dollhouseOpen: !state.dollhouseOpen);
+  }
+
+  void closeDollhouse() {
+    if (state.dollhouseOpen) {
+      state = state.copyWith(dollhouseOpen: false);
+    }
+  }
+
+  void toggleHotspotEditMode() {
+    final next = !state.hotspotEditMode;
+    state = state.copyWith(hotspotEditMode: next);
+    showToast(next ? '热点编辑：对准门口点「+」放置，点击现有热点删除' : '已退出热点编辑');
+  }
+
+  /// Opens a room inside the multi-room tour. When triggered via a doorway
+  /// hotspot, runs a quick zoom-in fly-through before crossfading smoothly.
+  Future<void> openRoom(VrRoom room, {VrHotspot? viaHotspot}) async {
+    if (viaHotspot != null) {
+      // Subtle fly-through look & zoom-in toward the doorway.
+      final targetYaw = viaHotspot.yaw;
+      final targetPitch = viaHotspot.pitch;
+      final startYaw = state.yaw;
+      final startPitch = state.pitch;
+      final startFov = state.fov;
+      final dYaw = normalizeDeg180(targetYaw - startYaw);
+      const steps = 6;
+      for (var i = 1; i <= steps; i++) {
+        final t = i / steps;
+        state = state.copyWith(
+          yaw: normalizeDeg360(startYaw + dYaw * t),
+          pitch: clampPitch(startPitch + (targetPitch - startPitch) * t),
+          fov: (startFov + (42.0 - startFov) * t).clamp(35.0, 105.0),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 24));
+      }
+    }
+
+    Uint8List? bytes;
+    String? workId;
+    var pW = 2048;
+    var pH = 1024;
+    if (room.workId != null) {
+      for (final w in state.gallery) {
+        if (w.id == room.workId) {
+          final f = File(w.imagePath);
+          if (await f.exists()) {
+            bytes = await f.readAsBytes();
+            workId = w.id;
+            pW = w.width;
+            pH = w.height;
+          }
+          break;
+        }
+      }
+    }
+
+    if (bytes == null) {
+      final preset = room.demoSource == CaptureSource.camera
+          ? CaptureSource.sunset
+          : room.demoSource;
+      bytes = _demoCache[preset];
+      if (bytes == null) {
+        final generated = await compute(_generateDemoJpeg, preset);
+        _demoCache[preset] = generated;
+        bytes = generated;
+      }
+    }
+
+    state = state.copyWith(
+      mode: AppMode.preview,
+      dollhouseOpen: false,
+      activeRoomId: room.id,
+      activeWorkId: workId,
+      activeDemoSource: room.demoSource,
+      previewBytes: bytes,
+      activePreviewWidth: pW,
+      activePreviewHeight: pH,
+      yaw: room.defaultYaw,
+      pitch: room.defaultPitch,
+      fov: PanoConstants.defaultFov,
+      projectionView: ProjectionView.normal,
+    );
+  }
+
+  Future<void> addHotspotAtCurrentView({
+    required String targetRoomId,
+    String? label,
+  }) async {
+    final tour = state.tour;
+    final current = state.activeRoom;
+    if (tour == null || current == null) return;
+    final target = tour.findRoom(targetRoomId);
+    if (target == null) return;
+
+    final hs = VrHotspot(
+      id: _uuid.v4(),
+      targetRoomId: targetRoomId,
+      yaw: state.yaw,
+      pitch: state.pitch,
+      label: label ?? target.name,
+    );
+    final updatedRooms = tour.rooms.map((r) {
+      if (r.id != current.id) return r;
+      return r.copyWith(hotspots: [...r.hotspots, hs]);
+    }).toList();
+    final updatedTour = tour.copyWith(rooms: updatedRooms);
+    state = state.copyWith(tour: updatedTour);
+    await _tourRepo.saveTour(updatedTour);
+    showToast('已添加前往「${target.name}」的跳转热点');
+  }
+
+  Future<void> deleteHotspot(String hotspotId) async {
+    final tour = state.tour;
+    final current = state.activeRoom;
+    if (tour == null || current == null) return;
+    final updatedRooms = tour.rooms.map((r) {
+      if (r.id != current.id) return r;
+      return r.copyWith(
+        hotspots: r.hotspots.where((h) => h.id != hotspotId).toList(),
+      );
+    }).toList();
+    final updatedTour = tour.copyWith(rooms: updatedRooms);
+    state = state.copyWith(tour: updatedTour);
+    await _tourRepo.saveTour(updatedTour);
+    showToast('已删除热点');
+  }
+
+  Future<void> addRoomToTour({
+    required String name,
+    required RoomCategory category,
+    String? workId,
+    CaptureSource demoSource = CaptureSource.sunset,
+    bool autoLinkToCurrent = true,
+  }) async {
+    final tour = state.tour ?? createDefaultDemoTour();
+    final anchor = state.activeRoom ?? (tour.rooms.isNotEmpty ? tour.rooms.last : null);
+    final newId = _uuid.v4();
+    final nx = (anchor?.x ?? 0) + (anchor?.width ?? 4.0) * 0.96 + 0.4;
+    final nz = (anchor?.z ?? 0) + (tour.rooms.length.isEven ? 3.8 : -3.8);
+
+    final newRoom = VrRoom(
+      id: newId,
+      name: name,
+      category: category,
+      workId: workId,
+      demoSource: demoSource,
+      x: nx,
+      z: nz,
+      width: 4.0,
+      depth: 3.6,
+      height: 2.8,
+      defaultYaw: 180,
+      hotspots: (autoLinkToCurrent && anchor != null)
+          ? [
+              VrHotspot(
+                id: _uuid.v4(),
+                targetRoomId: anchor.id,
+                yaw: 0,
+                pitch: -12,
+                label: anchor.name,
+              ),
+            ]
+          : const [],
+    );
+
+    final updatedRooms = <VrRoom>[
+      for (final r in tour.rooms)
+        (autoLinkToCurrent && anchor != null && r.id == anchor.id)
+            ? r.copyWith(
+                hotspots: [
+                  ...r.hotspots,
+                  VrHotspot(
+                    id: _uuid.v4(),
+                    targetRoomId: newId,
+                    yaw: state.yaw,
+                    pitch: -12,
+                    label: name,
+                  ),
+                ],
+              )
+            : r,
+      newRoom,
+    ];
+    final updatedTour = tour.copyWith(rooms: updatedRooms);
+    state = state.copyWith(tour: updatedTour);
+    await _tourRepo.saveTour(updatedTour);
+    await openRoom(newRoom);
+    showToast('已新增「$name」并加入 3D 户型');
+  }
+
+  Future<void> loadDemoScene(CaptureSource preset) async {
+    final normalized = preset == CaptureSource.camera ? CaptureSource.sunset : preset;
+    var bytes = _demoCache[normalized];
+    if (bytes == null) {
+      final generated = await compute(_generateDemoJpeg, normalized);
+      _demoCache[normalized] = generated;
+      bytes = generated;
+    }
+    state = state.copyWith(
+      mode: AppMode.preview,
+      activeWorkId: null,
+      activeDemoSource: normalized,
+      previewBytes: bytes,
+      activePreviewWidth: 2048,
+      activePreviewHeight: 1024,
+      yaw: 180.0,
+      pitch: 0.0,
+      fov: PanoConstants.defaultFov,
+    );
+  }
 
   void nudgeAttitude({double dYaw = 0, double dPitch = 0}) {
     state = state.copyWith(
@@ -562,6 +868,7 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
       frame,
       yawDeg: point.yaw,
       pitchDeg: point.pitch,
+      rollDeg: state.source == CaptureSource.camera ? state.roll : 0,
     );
 
     final updated = state.points
@@ -576,11 +883,36 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     final preset = state.source == CaptureSource.camera
         ? CaptureSource.sunset
         : state.source;
-    final full = generateProceduralEquirectangular(preset);
-    stitcher.buffer = full;
+    state = state.copyWith(isStitching: true);
+    final fullBytes = await compute(_generateDemoJpeg, preset);
+    _demoCache[preset] = fullBytes;
+    final full = img.decodeJpg(fullBytes);
+    if (full != null) {
+      stitcher.buffer = full;
+    }
     final updated = state.points.map((e) => e.copyWith(captured: true)).toList();
-    state = state.copyWith(points: updated);
-    await completeStitching(titlePrefix: '${preset.label} · 一键全景');
+    final work = await _persistWork(
+      bytes: fullBytes,
+      title: '${preset.label} · 一键全景',
+      source: preset.name,
+      width: 2048,
+      height: 1024,
+    );
+    state = state.copyWith(
+      points: updated,
+      isStitching: false,
+      mode: AppMode.preview,
+      previewBytes: fullBytes,
+      activeWorkId: work.id,
+      activeDemoSource: preset,
+      activePreviewWidth: 2048,
+      activePreviewHeight: 1024,
+      yaw: 180.0,
+      pitch: 0.0,
+      fov: PanoConstants.defaultFov,
+      gallery: [work, ...state.gallery.where((e) => e.id != work.id)],
+    );
+    showToast('全景合成完成！支持惯性拖拽、双指缩放与小行星视角');
   }
 
   Future<void> completeStitching({String? titlePrefix}) async {
@@ -606,9 +938,14 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
       mode: AppMode.preview,
       previewBytes: bytes,
       activeWorkId: work.id,
+      activePreviewWidth: stitcher.width,
+      activePreviewHeight: stitcher.height,
+      yaw: 180.0,
+      pitch: 0.0,
+      fov: PanoConstants.defaultFov,
       gallery: [work, ...state.gallery.where((e) => e.id != work.id)],
     );
-    showToast('全景合成完成！支持拖拽环顾与小行星视角');
+    showToast('全景合成完成！支持惯性拖拽、双指缩放与小行星视角');
   }
 
   Future<PanoWork> _persistWork({
@@ -675,6 +1012,11 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
       mode: AppMode.preview,
       previewBytes: jpg,
       activeWorkId: work.id,
+      activePreviewWidth: decoded.width,
+      activePreviewHeight: decoded.height,
+      yaw: 180.0,
+      pitch: 0.0,
+      fov: PanoConstants.defaultFov,
       gallery: [work, ...state.gallery.where((e) => e.id != work.id)],
     );
     showToast('已导入全景图');
@@ -693,7 +1035,11 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     state = state.copyWith(
       activeWorkId: id,
       previewBytes: bytes,
+      activePreviewWidth: work.width,
+      activePreviewHeight: work.height,
       mode: AppMode.preview,
+      yaw: 180.0,
+      pitch: 0.0,
     );
   }
 
@@ -802,46 +1148,74 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     required int height,
   }) {
     final out = img.Image(width: width, height: height, numChannels: 4);
-    final aspect = width / height;
-    final fovY = degToRad(fov);
-    final fovX = fovY * aspect;
+    final aspect = width / math.max(height, 1);
+    final fovY = degToRad(fov.clamp(25.0, 125.0));
+    final halfH = math.tan(fovY * 0.5);
+    final halfW = halfH * aspect;
     final yaw0 = degToRad(lon);
     final pitch0 = degToRad(lat);
+    final cp = math.cos(pitch0);
+    final sp = math.sin(pitch0);
+    final cy = math.cos(yaw0);
+    final sy = math.sin(yaw0);
+    final srcW = pano.width;
+    final srcH = pano.height;
 
     for (var y = 0; y < height; y++) {
       final ny = (y + 0.5) / height * 2 - 1;
       for (var x = 0; x < width; x++) {
         final nx = (x + 0.5) / width * 2 - 1;
-        final dirX = math.tan(nx * fovX / 2);
-        final dirY = -math.tan(ny * fovY / 2);
-        final dirZ = 1.0;
-        final len = math.sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ);
-        var dx = dirX / len;
-        var dy = dirY / len;
-        var dz = dirZ / len;
+        // Exact rectilinear pinhole perspective projection (matches GPU shader).
+        final rx = nx * halfW;
+        final ry = -ny * halfH;
+        const rz = 1.0;
+        final len = math.sqrt(rx * rx + ry * ry + rz * rz);
+        final ndx = rx / len;
+        final ndy = ry / len;
+        final ndz = rz / len;
 
-        // Rotate by pitch then yaw.
-        final cp = math.cos(pitch0);
-        final sp = math.sin(pitch0);
-        final y2 = dy * cp - dz * sp;
-        final z2 = dy * sp + dz * cp;
-        dy = y2;
-        dz = z2;
-        final cy = math.cos(yaw0);
-        final sy = math.sin(yaw0);
-        final x3 = dx * cy + dz * sy;
-        final z3 = -dx * sy + dz * cy;
-        dx = x3;
-        dz = z3;
+        // Positive pitch looks UP toward zenith.
+        final py1 = ndy * cp + ndz * sp;
+        final pz1 = -ndy * sp + ndz * cp;
+        final wx = ndx * cy + pz1 * sy;
+        final wz = -ndx * sy + pz1 * cy;
 
-        final theta = math.atan2(dx, dz);
-        final phi = math.asin(dy.clamp(-1.0, 1.0));
-        final u = normalizeDeg360(radToDeg(theta)) / 360.0;
-        final v = 0.5 - radToDeg(phi) / 180.0;
-        final px = (u * pano.width).floor().clamp(0, pano.width - 1);
-        final py = (v * pano.height).floor().clamp(0, pano.height - 1);
-        final c = pano.getPixel(px, py);
-        out.setPixelRgba(x, y, c.r.toInt(), c.g.toInt(), c.b.toInt(), 255);
+        final theta = math.atan2(wx, wz);
+        final phi = math.asin(py1.clamp(-1.0, 1.0));
+        var u = (theta / (2 * math.pi)) % 1.0;
+        if (u < 0) u += 1.0;
+        final v = (0.5 - phi / math.pi).clamp(0.0, 1.0);
+
+        // Seam-free bilinear sample
+        final fx = u * srcW - 0.5;
+        final fy = v * srcH - 0.5;
+        final ix0 = ((fx.floor() % srcW) + srcW) % srcW;
+        final ix1 = (ix0 + 1) % srcW;
+        final iy0 = fy.floor().clamp(0, srcH - 1);
+        final iy1 = (iy0 + 1).clamp(0, srcH - 1);
+        final tx = fx - fx.floor();
+        final ty = fy - fy.floor();
+
+        final p00 = pano.getPixel(ix0, iy0);
+        final p10 = pano.getPixel(ix1, iy0);
+        final p01 = pano.getPixel(ix0, iy1);
+        final p11 = pano.getPixel(ix1, iy1);
+
+        final rTop = p00.r + (p10.r - p00.r) * tx;
+        final gTop = p00.g + (p10.g - p00.g) * tx;
+        final bTop = p00.b + (p10.b - p00.b) * tx;
+        final rBot = p01.r + (p11.r - p01.r) * tx;
+        final gBot = p01.g + (p11.g - p01.g) * tx;
+        final bBot = p01.b + (p11.b - p01.b) * tx;
+
+        out.setPixelRgba(
+          x,
+          y,
+          (rTop + (rBot - rTop) * ty).round().clamp(0, 255),
+          (gTop + (gBot - gTop) * ty).round().clamp(0, 255),
+          (bTop + (bBot - bTop) * ty).round().clamp(0, 255),
+          255,
+        );
       }
     }
     return out;
@@ -907,4 +1281,9 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     cameraController?.dispose();
     super.dispose();
   }
+}
+
+Uint8List _generateDemoJpeg(CaptureSource preset) {
+  final full = generateProceduralEquirectangular(preset, width: 2048, height: 1024);
+  return Uint8List.fromList(img.encodeJpg(full, quality: 92));
 }
