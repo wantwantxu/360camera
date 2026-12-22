@@ -44,5 +44,5 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 
-# Local release artifacts
-/dist/
+# WorkBuddy local data
+.workbuddy/
