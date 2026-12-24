@@ -1,6 +1,7 @@
 abstract final class PanoConstants {
-  static const maxCapturePoints = 14;
-  static const vrCapturePointCount = 24;
+  static const maxCapturePoints = 26;
+  static const vrCapturePointCount = 26;
+  static const vrRingPointCount = 24;
   static const vrPointSpacingM = 2.6;
   static const stitchWidth2k = 2048;
   static const stitchHeight2k = 1024;
@@ -10,8 +11,11 @@ abstract final class PanoConstants {
   static const minFov = 35.0;
   static const maxFov = 105.0;
   static const autoLockHoldMs = 650;
-  static const alignThresholdDeg = 12.0;
+  static const alignThresholdDeg = 8.0;
+  static const shutterAlignDeg = 10.0;
   static const rollWarnDeg = 8.0;
+  static const polePitchDeg = 89.0;
+  static const minStitchCoverage = 0.92;
 
   // 拼接
   /// 相机主摄对角线视场角估计值。camera 插件不暴露焦距，

@@ -109,7 +109,14 @@ class SpacesHomePage extends ConsumerWidget {
                                     ),
                                 ],
                               ),
-                            const SizedBox(height: 26),
+                            const SizedBox(height: 18),
+                            Center(
+                              child: TextButton(
+                                onPressed: () => context.push('/studio'),
+                                child: const Text('打开作品库与演示拼接'),
+                              ),
+                            ),
+                            const SizedBox(height: 8),
                             const _FooterNote(),
                           ],
                         ),
@@ -270,7 +277,7 @@ class _Hero extends StatelessWidget {
                       ),
                       SizedBox(width: 5),
                       Text(
-                        '24 方向采集 · 自动拼接',
+                        '26 方向采集 · 自动拼接',
                         style: TextStyle(
                           color: Color(0xFFECD8D2),
                           fontSize: 10,
@@ -716,8 +723,8 @@ class _GuideSheet extends StatelessWidget {
               ),
               const _GuideStep(
                 index: '02',
-                title: '跟随指示环采集 24 个方向',
-                body: '缓慢转动手机，对准屏幕上的圆点后会自动拍摄。水平、仰拍、俯拍共三圈。',
+                title: '跟随指示环采集 26 个方向',
+                body: '缓慢转动手机，对准屏幕上的圆点后会自动拍摄。水平、仰拍、俯拍三圈之后，再补拍天顶和地面。',
                 icon: Icons.threesixty_rounded,
               ),
               const _GuideStep(

@@ -71,6 +71,17 @@ void main() {
     });
   });
 
+  group('createVrCapturePoints', () {
+    test('adds zenith and nadir after the 24 ring frames', () {
+      final pts = createVrCapturePoints();
+      expect(pts, hasLength(26));
+      expect(pts.where((e) => e.ring == CaptureRing.zenith), hasLength(1));
+      expect(pts.where((e) => e.ring == CaptureRing.nadir), hasLength(1));
+      expect(pts.firstWhere((e) => e.id == 'Z-01').pitch, 89);
+      expect(pts.firstWhere((e) => e.id == 'N-01').pitch, -89);
+    });
+  });
+
   group('VrSpace persistence', () {
     test('JSON round-trip keeps heading, labels, and cover', () {
       final space = VrSpace(

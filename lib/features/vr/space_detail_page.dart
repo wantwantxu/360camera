@@ -553,7 +553,7 @@ class _CoverHero extends StatelessWidget {
                           Text(
                             ready
                                 ? '${space.points.length} 个点位 · ${space.labelCount} 个空间标签 · 步进式漫游'
-                                : '跟随 24 方向引导完成拍摄，自动拼接与串联',
+                                : '跟随 26 方向引导完成拍摄，自动拼接与串联',
                             style: const TextStyle(
                               color: Color(0xBFFFFFFF),
                               fontSize: 10,
@@ -1143,7 +1143,7 @@ class _AddPointSheet extends StatelessWidget {
                 context,
                 icon: Icons.camera_alt_rounded,
                 title: '现场采集',
-                subtitle: '24 方向引导拍摄并自动拼接',
+                subtitle: '26 方向引导拍摄并自动拼接',
                 accent: true,
                 value: _AddPointAction.capture,
               ),
@@ -1407,7 +1407,7 @@ class _QuickGuideSheet extends StatelessWidget {
               ),
               const _MiniTip(
                 icon: Icons.threesixty_rounded,
-                text: '水平 8 张、仰拍 8 张、俯拍 8 张，共 24 个方向。',
+                text: '水平 8 张、仰拍 8 张、俯拍 8 张，再拍天顶和地面，共 26 个方向。',
               ),
               const _MiniTip(
                 icon: Icons.directions_walk_rounded,

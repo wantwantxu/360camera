@@ -235,7 +235,7 @@ class _PanoramaReviewDockState extends ConsumerState<PanoramaReviewDock> {
       builder: (ctx) => AlertDialog(
         backgroundColor: PanoColors.bgCard,
         title: const Text('重新拍摄'),
-        content: const Text('将删除刚生成的全景作品并重新进行 14 点位拍摄，确认继续？'),
+        content: const Text('将删除刚生成的全景作品并重新进行 26 向拍摄，确认继续？'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),

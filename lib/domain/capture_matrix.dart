@@ -1,3 +1,4 @@
+import '../core/constants.dart';
 import 'capture_point.dart';
 
 /// Standard 14-point spherical capture matrix (matches HTML prototype).
@@ -86,4 +87,26 @@ List<CapturePoint> createVr24Points({double yawOffsetDeg = 0}) {
   }
 
   return pts;
+}
+
+/// Full mobile VR capture: 24 ring frames plus zenith and nadir.
+///
+/// Pitch is clamped to ±89° in the attitude tracker, so the pole targets sit
+/// at ±89° where a typical phone vertical FOV still covers the pole.
+List<CapturePoint> createVrCapturePoints({double yawOffsetDeg = 0}) {
+  return [
+    ...createVr24Points(yawOffsetDeg: yawOffsetDeg),
+    CapturePoint(
+      id: 'Z-01',
+      ring: CaptureRing.zenith,
+      yaw: yawOffsetDeg % 360.0,
+      pitch: PanoConstants.polePitchDeg,
+    ),
+    CapturePoint(
+      id: 'N-01',
+      ring: CaptureRing.nadir,
+      yaw: yawOffsetDeg % 360.0,
+      pitch: -PanoConstants.polePitchDeg,
+    ),
+  ];
 }

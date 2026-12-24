@@ -46,3 +46,6 @@ app.*.map.json
 
 # WorkBuddy local data
 .workbuddy/
+
+.workbuddy-ai/
+release/

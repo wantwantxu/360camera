@@ -14,12 +14,15 @@ final _router = GoRouter(
   routes: [
     GoRoute(
       path: '/',
-      builder: (context, state) => const CameraLifecycle(child: HomePage()),
+      builder: (context, state) => const SpacesHomePage(),
     ),
-    // VR 空间采集（远程功能作为补充入口）
     GoRoute(
       path: '/spaces',
-      builder: (context, state) => const SpacesHomePage(),
+      redirect: (context, state) => '/',
+    ),
+    GoRoute(
+      path: '/studio',
+      builder: (context, state) => const CameraLifecycle(child: HomePage()),
     ),
     GoRoute(
       path: '/space/:spaceId',

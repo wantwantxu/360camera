@@ -660,7 +660,7 @@ class InspectionController extends StateNotifier<InspectionState> {
     pano.startInspectionCapture(yawOffsetDeg: pano.state.yaw);
     _endGuidanceStreams();
     state = state.copyWith(stage: InspectionStage.panorama, referenceMode: ReferenceCompareMode.none);
-    _toast('已锁定起始方向，按点位指引完成 14 点拍摄');
+    _toast('已锁定起始方向，按点位指引完成 26 向拍摄');
   }
 
   Future<void> finishPanoramaCapture() async {

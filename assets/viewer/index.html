@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#07090d">
+<link rel="icon" href="data:,">
+<title>PANO 360 · VR 实景漫游</title>
+<link rel="stylesheet" href="./viewer.css">
+</head>
+<body>
+<div id="app" data-mode="pano">
+  <canvas id="gl"></canvas>
+  <div id="vignette"></div>
+
+  <!-- 热点 / 标签层 -->
+  <div id="overlay"></div>
+  <div id="reticle" aria-hidden="true"><i></i></div>
+  <div id="edit-bar">
+    <button id="btn-place-hotspot" type="button">
+      <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+      <span>在此视角放置跳转热点</span>
+    </button>
+  </div>
+  <div id="dh-labels"></div>
+  <div id="dh-hint">拖动旋转 · 双指缩放 · 点击房间进入</div>
+
+  <!-- 顶部栏 -->
+  <header id="topbar">
+    <button id="btn-back" class="top-icon" type="button" aria-label="返回">
+      <svg viewBox="0 0 24 24"><path d="M15 4.5L7.5 12l7.5 7.5"/></svg>
+    </button>
+    <button id="btn-title" type="button">
+      <span id="title-text">实景全景</span>
+      <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+    </button>
+    <button id="btn-refresh" class="top-icon" type="button" aria-label="刷新">
+      <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.35-5.65"/><path d="M20 4.5V10h-5.5"/></svg>
+    </button>
+  </header>
+
+  <!-- 右侧工具栏 -->
+  <nav id="tools" aria-label="工具栏"></nav>
+
+  <!-- 滤镜面板 -->
+  <div id="filter-panel" class="panel"></div>
+
+  <!-- 平面图面板 -->
+  <div id="plan-panel" class="panel">
+    <canvas id="plan-canvas" width="384" height="280"></canvas>
+    <div class="plan-hint">空间位置示意 · 点击切换点位</div>
+  </div>
+
+  <!-- 底部信息区 -->
+  <footer id="bottombar">
+    <div id="watermark">PANO 360 Pro</div>
+    <div id="strip"></div>
+    <div id="inforow">
+      <button id="avatar-btn" type="button" aria-label="全景库">
+        <span id="avatar">
+          <svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="3.2"/><circle cx="8.4" cy="11" r="1.5"/><path d="M4 17l5-4 3 2.5 4-3 4 3.5"/></svg>
+        </span>
+      </button>
+      <div class="info-text">
+        <div id="info-title"></div>
+        <div id="info-sub"></div>
+      </div>
+      <button id="action-btn" type="button"></button>
+    </div>
+    <div id="footer">
+      <span id="footer-left"></span><i></i><span id="footer-right"></span>
+    </div>
+  </footer>
+
+  <!-- 场景列表 -->
+  <div id="scene-sheet">
+    <div class="sheet-panel">
+      <div class="sheet-head">
+        <span id="sheet-title">选择场景</span>
+        <button id="sheet-close" type="button" aria-label="关闭">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div id="sheet-grid"></div>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+  <div id="fade"></div>
+
+  <div id="loading">
+    <div class="spinner"></div>
+    <div id="loading-text">正在载入全景…</div>
+    <button id="retry-btn" type="button">重新载入</button>
+  </div>
+
+  <div id="empty">
+    <svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="3.2"/><circle cx="8.4" cy="11" r="1.5"/><path d="M4 17l5-4 3 2.5 4-3 4 3.5"/></svg>
+    <div id="empty-text">暂无可预览的全景</div>
+  </div>
+</div>
+<script type="module" src="./viewer.js"></script>
+</body>
+</html>

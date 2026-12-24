@@ -16,6 +16,8 @@ import '../capture/widgets/camera_preview_cover.dart';
 import '../capture/widgets/capture_hud.dart';
 import '../preview/pano_sphere_view.dart';
 import '../session/pano_session.dart';
+import '../viewer/pano_tour_manifest.dart';
+import '../viewer/pano_tour_view.dart';
 import 'space_routes.dart';
 import 'spaces_controller.dart';
 
@@ -44,6 +46,7 @@ class _SpaceCapturePageState extends ConsumerState<SpaceCapturePage> {
   bool _allowPop = false;
   bool _autoFinishTriggered = false;
   String? _lastSavedPointId;
+  final PanoTourController _reviewViewer = PanoTourController();
 
   @override
   void initState() {
@@ -170,6 +173,19 @@ class _SpaceCapturePageState extends ConsumerState<SpaceCapturePage> {
 
   Widget _buildBackdrop(PanoSessionState pano) {
     if (_phase == _CapturePhase.review) {
+      final work = pano.activeWork;
+      if (work != null && work.imagePath.isNotEmpty) {
+        return PanoTourView(
+          spec: buildCaptureReviewSpec(
+            work,
+            title: _nameController.text.trim().isEmpty
+                ? work.title
+                : _nameController.text.trim(),
+          ),
+          controller: _reviewViewer,
+          extraSafeBottom: MediaQuery.sizeOf(context).height * 0.42,
+        );
+      }
       return PanoSphereView(
         imageBytes: pano.previewBytes,
         lon: pano.yaw,
@@ -263,7 +279,7 @@ class _SpaceCapturePageState extends ConsumerState<SpaceCapturePage> {
           children: [
             _DarkTopBar(
               title: space.name,
-              subtitle: '第 $nextNumber 个点位 · 24 方向采集',
+              subtitle: '第 $nextNumber 个点位 · 26 方向采集',
               onBack: _requestExit,
               trailing: _PointCounter(count: space.points.length),
             ),
@@ -329,7 +345,7 @@ class _SpaceCapturePageState extends ConsumerState<SpaceCapturePage> {
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    '保持手机竖直、机位不动，以身体带动手机缓慢转动。系统会引导 24 个方向，稳定后自动锁定拍摄并合成 4K 全景。',
+                    '保持手机竖直、机位不动，以身体带动手机缓慢转动。系统会引导 26 个方向（含天顶和地面），稳定后自动锁定拍摄并合成 4K 全景。',
                     style: TextStyle(
                       color: Colors.white60,
                       fontSize: 13,
@@ -449,7 +465,7 @@ class _SpaceCapturePageState extends ConsumerState<SpaceCapturePage> {
                             ? '等待摄像头'
                             : !hasHeading
                                 ? '等待指南针'
-                                : '开始采集 24 方向',
+                                : '开始采集 26 方向',
                       ),
                     ),
                   ),
@@ -485,7 +501,7 @@ class _SpaceCapturePageState extends ConsumerState<SpaceCapturePage> {
   Widget _buildCaptureLayer(VrSpace space, PanoSessionState pano) {
     final total = pano.points.length;
     final captured = pano.capturedCount;
-    final rollWarn = pano.roll.abs() > PanoConstants.rollWarnDeg;
+    final rollWarn = !pano.rollLevelOk;
     final locked = pano.lockedTargetId;
     final guide = rollWarn
         ? '手机倾斜 ${pano.roll.abs().toStringAsFixed(0)}° · 请保持竖直'
@@ -583,7 +599,7 @@ class _SpaceCapturePageState extends ConsumerState<SpaceCapturePage> {
               children: [
                 _DarkTopBar(
                   title: '点位拍摄完成',
-                  subtitle: '拖动查看全景 · 双指缩放',
+                  subtitle: '三维环视 · 可切换小行星视角',
                   onBack: _requestExit,
                   trailing: Container(
                     padding:
@@ -611,12 +627,33 @@ class _SpaceCapturePageState extends ConsumerState<SpaceCapturePage> {
                     ),
                   ),
                 ),
-                const Spacer(),
-                Text(
-                  partial ? '部分方向未覆盖，边缘可能有拉伸' : '拖动检查拼接效果',
-                  style: const TextStyle(
-                    color: Colors.white54,
-                    fontSize: 11.5,
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Wrap(
+                    spacing: 8,
+                    children: [
+                      _ReviewPreviewChip(
+                        icon: Icons.public_rounded,
+                        label: '小行星',
+                        onTap: () => unawaited(_reviewViewer.togglePlanet()),
+                      ),
+                      _ReviewPreviewChip(
+                        icon: Icons.threesixty_rounded,
+                        label: '自动巡航',
+                        onTap: () => unawaited(_reviewViewer.setAutoRotate(true)),
+                      ),
+                    ],
+                  ),
+                ),
+                const Expanded(child: IgnorePointer(child: SizedBox.expand())),
+                IgnorePointer(
+                  child: Text(
+                    partial ? '部分方向未覆盖，边缘可能有拉伸' : '拖动环视三维全景，检查拼接效果',
+                    style: const TextStyle(
+                      color: Colors.white54,
+                      fontSize: 11.5,
+                    ),
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -886,26 +923,17 @@ class _SpaceCapturePageState extends ConsumerState<SpaceCapturePage> {
     final space = ref.read(spacesProvider).byId(widget.spaceId);
     if (space == null) return;
     final captured = pano.capturedCount;
-    if (captured == 0) {
-      _showSnack('请先拍摄至少一个方向');
-      return;
-    }
     if (captured < pano.points.length) {
-      final go = await _confirm(
-        title: '还有 ${pano.points.length - captured} 个方向未拍摄',
-        content: '未覆盖区域会使用已有画面近似填充，可能出现拉伸。可以继续补拍，或直接合成。',
-        confirmLabel: '仍然合成',
-        cancelLabel: '继续补拍',
-      );
-      if (go != true || !mounted) return;
+      _showSnack('请拍完全部 ${pano.points.length} 个方向后再合成');
+      return;
     }
     setState(() => _phase = _CapturePhase.stitching);
     final titleName = _nameController.text.trim().isEmpty
         ? '点位 ${space.points.length + 1}'
         : _nameController.text.trim();
-    final work = await ref
-        .read(panoSessionProvider.notifier)
-        .completeStitching(titlePrefix: '${space.name} · $titleName');
+    final work = await ref.read(panoSessionProvider.notifier).completeStitching(
+          titlePrefix: '${space.name} · $titleName',
+        );
     if (!mounted) return;
     if (work != null) {
       setState(() {
@@ -921,7 +949,7 @@ class _SpaceCapturePageState extends ConsumerState<SpaceCapturePage> {
     if (_busy) return;
     final confirmed = await _confirm(
       title: '重拍这个点位',
-      content: '当前已合成的全景会从作品库删除，然后重新开始 24 方向采集。',
+      content: '当前已合成的全景会从作品库删除，然后重新开始 26 方向采集。',
       confirmLabel: '重拍',
       destructive: true,
     );
@@ -1397,6 +1425,9 @@ class _VrProgressCard extends StatelessWidget {
   }
 
   int _ringSize(int total, int index) {
+    if (total >= 26) {
+      return index == 1 ? 8 : 9;
+    }
     if (total == 0) return 0;
     final perRing = total ~/ 3;
     if (total % 3 == 0) return perRing;
@@ -1521,7 +1552,8 @@ class _CaptureControls extends StatelessWidget {
                   icon: Icons.check_rounded,
                   label: '完成',
                   accent: true,
-                  enabled: pano.capturedCount > 0,
+                  enabled: pano.points.isNotEmpty &&
+                      pano.capturedCount == pano.points.length,
                   onTap: onFinish,
                 ),
               ),
@@ -1792,7 +1824,7 @@ class _ReviewPanel extends StatelessWidget {
                       const SizedBox(height: 2),
                       Text(
                         captured >= total
-                            ? '24 方向完整覆盖 · 4K 等距全景'
+                            ? '26 方向完整覆盖 · 4K 等距全景'
                             : '$captured/$total 方向 · 边缘可能有拉伸',
                         style: const TextStyle(
                           color: SpaceColors.inkMuted,
@@ -1920,6 +1952,48 @@ class _ReviewPanel extends StatelessWidget {
   }
 }
 
+class _ReviewPreviewChip extends StatelessWidget {
+  const _ReviewPreviewChip({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.black.withValues(alpha: 0.45),
+      borderRadius: BorderRadius.circular(99),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(99),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 14, color: Colors.white),
+              const SizedBox(width: 5),
+              Text(
+                label,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _RoomChip extends StatelessWidget {
   const _RoomChip({required this.label, required this.onTap});
 
@@ -2034,7 +2108,7 @@ class _StitchingOverlay extends StatelessWidget {
             ),
             const SizedBox(height: 20),
             const Text(
-              '正在拼接 24 方向全景',
+              '正在拼接全景',
               style: TextStyle(
                 color: Colors.white,
                 fontSize: 16,

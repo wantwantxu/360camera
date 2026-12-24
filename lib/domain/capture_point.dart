@@ -1,10 +1,12 @@
-enum CaptureRing { upper, mid, lower }
+enum CaptureRing { upper, mid, lower, zenith, nadir }
 
 extension CaptureRingX on CaptureRing {
   String get label => switch (this) {
         CaptureRing.upper => '仰拍环',
         CaptureRing.mid => '水平环',
         CaptureRing.lower => '俯拍环',
+        CaptureRing.zenith => '天顶',
+        CaptureRing.nadir => '地面',
       };
 }
 

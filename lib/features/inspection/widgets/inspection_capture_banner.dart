@@ -55,7 +55,7 @@ class InspectionCaptureBanner extends ConsumerWidget {
                 ),
                 const SizedBox(height: 1),
                 Text(
-                  '360° 拍摄 · 已捕捉 ${pano.capturedCount}/14'
+                  '360° 拍摄 · 已捕捉 ${pano.capturedCount}/${pano.points.length}'
                   '${point.referenceImagePath == null ? '' : ' · 有参考照片'}',
                   style: const TextStyle(color: PanoColors.textMuted, fontSize: 9),
                 ),
@@ -105,7 +105,7 @@ class InspectionCaptureBanner extends ConsumerWidget {
         content: Text(
           captured == 0
               ? '本次点位尚未捕捉任何画面，确认退出？'
-              : '已捕捉 $captured/14 个点位，退出将丢弃本次未合成的画面。确认退出？',
+              : '已捕捉 $captured/${ref.read(panoSessionProvider).points.length} 个点位，退出将丢弃本次未合成的画面。确认退出？',
         ),
         actions: [
           TextButton(

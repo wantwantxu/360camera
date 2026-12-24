@@ -27,8 +27,8 @@ extension ColorFilterIdX on ColorFilterId {
 extension CaptureSourceX on CaptureSource {
   String get label => switch (this) {
         CaptureSource.camera => '真实摄像头',
-        CaptureSource.sunset => '日落海滩',
-        CaptureSource.cyberpunk => '赛博都市',
-        CaptureSource.starry => '星空雪山',
+        CaptureSource.sunset => '岩岸湖景',
+        CaptureSource.cyberpunk => '暮色岩岸',
+        CaptureSource.starry => '夜色岩岸',
       };
 }

@@ -15,12 +15,20 @@ class CaptureProgressCard extends StatelessWidget {
     required this.mid,
     required this.lower,
     required this.total,
+    this.pointCount = PanoConstants.maxCapturePoints,
+    this.upperTotal = 9,
+    this.midTotal = 8,
+    this.lowerTotal = 9,
   });
 
   final int upper;
   final int mid;
   final int lower;
   final int total;
+  final int pointCount;
+  final int upperTotal;
+  final int midTotal;
+  final int lowerTotal;
 
   @override
   Widget build(BuildContext context) {
@@ -32,14 +40,14 @@ class CaptureProgressCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              _ring(PanoColors.cyan, '仰拍', '$upper/3'),
+              _ring(PanoColors.cyan, '仰拍', '$upper/$upperTotal'),
               const SizedBox(width: 10),
-              _ring(PanoColors.amber, '水平', '$mid/8'),
+              _ring(PanoColors.amber, '水平', '$mid/$midTotal'),
               const SizedBox(width: 10),
-              _ring(PanoColors.emerald, '俯拍', '$lower/3'),
+              _ring(PanoColors.emerald, '俯拍', '$lower/$lowerTotal'),
               const Spacer(),
               Text(
-                '$total/14',
+                '$total/$pointCount',
                 style: const TextStyle(
                   color: PanoColors.amber,
                   fontWeight: FontWeight.w800,
@@ -52,7 +60,7 @@ class CaptureProgressCard extends StatelessWidget {
           ClipRRect(
             borderRadius: BorderRadius.circular(99),
             child: LinearProgressIndicator(
-              value: total / PanoConstants.maxCapturePoints,
+              value: pointCount == 0 ? 0 : total / pointCount,
               minHeight: 4,
               backgroundColor: Colors.white12,
               valueColor: const AlwaysStoppedAnimation(PanoColors.amber),
@@ -96,7 +104,7 @@ class CenterReticle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final tilted = roll.abs() > PanoConstants.rollWarnDeg;
+    final tilted = warn;
     return IgnorePointer(
       child: Center(
         child: SizedBox(
@@ -254,9 +262,9 @@ class ArTargetsOverlay extends StatelessWidget {
           if (projected == null) continue;
           final aligned = lockedId == p.id;
           final color = switch (p.ring) {
-            CaptureRing.upper => PanoColors.cyan,
+            CaptureRing.upper || CaptureRing.zenith => PanoColors.cyan,
             CaptureRing.mid => PanoColors.amber,
-            CaptureRing.lower => PanoColors.emerald,
+            CaptureRing.lower || CaptureRing.nadir => PanoColors.emerald,
           };
           children.add(
             Positioned(
@@ -401,17 +409,19 @@ class _RadarPainter extends CustomPainter {
     for (final p in points) {
       final ang = degToRad(p.yaw - yaw - 90);
       final pr = switch (p.ring) {
+        CaptureRing.zenith => r * 0.12,
         CaptureRing.upper => r * 0.35,
         CaptureRing.mid => r * 0.62,
         CaptureRing.lower => r * 0.88,
+        CaptureRing.nadir => r * 0.96,
       };
       final pos = Offset(c.dx + math.cos(ang) * pr, c.dy + math.sin(ang) * pr);
       final color = p.captured
           ? PanoColors.emerald
           : switch (p.ring) {
-              CaptureRing.upper => PanoColors.cyan,
+              CaptureRing.upper || CaptureRing.zenith => PanoColors.cyan,
               CaptureRing.mid => PanoColors.amber,
-              CaptureRing.lower => PanoColors.emerald,
+              CaptureRing.lower || CaptureRing.nadir => PanoColors.emerald,
             };
       canvas.drawCircle(pos, p.captured ? 3.5 : 2.8, Paint()..color = color);
     }

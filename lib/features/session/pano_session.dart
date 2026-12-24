@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'package:camera/camera.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -23,8 +24,12 @@ import '../../domain/capture_point.dart';
 import '../../domain/export_options.dart';
 import '../../domain/pano_work.dart';
 import '../../domain/vr_tour.dart';
-import '../capture/procedural_pano.dart';
+import '../capture/camera_fov.dart';
+import '../capture/camera_frame_decoder.dart';
+import '../capture/demo_scene_assets.dart';
+import '../capture/pano_frame_renderer.dart';
 import '../capture/stitch_projector.dart';
+import '../capture/stitch_worker.dart';
 import '../preview/color_filters.dart';
 
 final panoSessionProvider =
@@ -117,12 +122,63 @@ class PanoSessionState {
   }
 
   int get capturedCount => points.where((e) => e.captured).length;
-  int get upperCount =>
-      points.where((e) => e.ring == CaptureRing.upper && e.captured).length;
+  int get upperCount => points
+      .where(
+        (e) =>
+            (e.ring == CaptureRing.upper || e.ring == CaptureRing.zenith) &&
+            e.captured,
+      )
+      .length;
   int get midCount =>
       points.where((e) => e.ring == CaptureRing.mid && e.captured).length;
-  int get lowerCount =>
-      points.where((e) => e.ring == CaptureRing.lower && e.captured).length;
+  int get lowerCount => points
+      .where(
+        (e) =>
+            (e.ring == CaptureRing.lower || e.ring == CaptureRing.nadir) &&
+            e.captured,
+      )
+      .length;
+  int ringTotal(CaptureRing ring) =>
+      points.where((e) => e.ring == ring).length;
+  int get upperTotal =>
+      ringTotal(CaptureRing.upper) + ringTotal(CaptureRing.zenith);
+  int get midTotal => ringTotal(CaptureRing.mid);
+  int get lowerTotal =>
+      ringTotal(CaptureRing.lower) + ringTotal(CaptureRing.nadir);
+
+  CapturePoint? get nearestUncaptured {
+    CapturePoint? best;
+    var bestAng = 1e9;
+    for (final p in points) {
+      if (p.captured) continue;
+      final ang = sphericalAngleDeg(yaw, pitch, p.yaw, p.pitch);
+      if (ang < bestAng) {
+        bestAng = ang;
+        best = p;
+      }
+    }
+    return best;
+  }
+
+  /// Pole shots tilt the phone past the usual roll gate, so level warnings
+  /// are skipped while aiming at zenith/nadir or already looking near a pole.
+  bool get polarAimActive {
+    if (pitch.abs() >= 65) return true;
+    final lockedId = lockedTargetId;
+    if (lockedId != null) {
+      for (final p in points) {
+        if (p.id == lockedId) {
+          return p.ring == CaptureRing.zenith || p.ring == CaptureRing.nadir;
+        }
+      }
+    }
+    final nearest = nearestUncaptured;
+    return nearest != null &&
+        (nearest.ring == CaptureRing.zenith || nearest.ring == CaptureRing.nadir);
+  }
+
+  bool get rollLevelOk =>
+      polarAimActive || roll.abs() <= PanoConstants.rollWarnDeg;
 
   PanoWork? get activeWork {
     if (activeWorkId == null) return null;
@@ -224,7 +280,7 @@ const _sentinel = Object();
 
 class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
   PanoSessionNotifier(this._galleryRepo, this._tourRepo)
-      : super(PanoSessionState(points: createStandard14Points())) {
+      : super(PanoSessionState(points: createVrCapturePoints())) {
     _init();
   }
 
@@ -232,6 +288,14 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
   final TourRepository _tourRepo;
   final _uuid = const Uuid();
   final stitcher = StitchProjector();
+  StitchWorker? _worker;
+  double _cameraDiagonalFovDeg = PanoConstants.cameraDiagonalFovDeg;
+  bool _capturing = false;
+  bool _cameraAeAfLocked = false;
+  double _attitudeRateDps = 0;
+  double? _rateYaw;
+  double? _ratePitch;
+  DateTime? _rateTs;
 
   CameraController? cameraController;
   StreamSubscription<GyroscopeEvent>? _gyroSub;
@@ -244,9 +308,15 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
   DateTime? _lastGyroTs;
   AccelerometerEvent? _lastAcc;
   bool _userDragging = false;
-  final Map<CaptureSource, Uint8List> _demoCache = {};
+  final Map<CaptureSource, _DemoEquirect> _demoEquirect = {};
+  int _demoFrameCounter = 0;
 
   Future<void> _init() async {
+    try {
+      _worker = await StitchWorker.spawn();
+    } catch (_) {
+      _worker = null;
+    }
     final works = await _galleryRepo.loadAll();
     final tour = await _tourRepo.loadActiveTour();
     final firstRoom = tour.rooms.isNotEmpty ? tour.rooms.first : null;
@@ -262,8 +332,7 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
       if (await f.exists()) preview = await f.readAsBytes();
     } else {
       final preset = firstRoom?.demoSource ?? CaptureSource.sunset;
-      final generated = await compute(_generateDemoJpeg, preset);
-      _demoCache[preset] = generated;
+      final generated = await _loadDemoJpeg(preset);
       preview = generated;
     }
     state = state.copyWith(
@@ -281,6 +350,7 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     _tick = Timer.periodic(const Duration(milliseconds: 33), (_) => _onTick());
     // Capture points are world-fixed; phone attitude drives the reticle.
     _startSensors();
+    _prewarmDemo(state.activeDemoSource);
     await initCamera();
   }
 
@@ -324,12 +394,14 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
       await cameraController?.dispose();
       final controller = CameraController(
         back,
-        ResolutionPreset.high,
+        ResolutionPreset.max,
         enableAudio: false,
         imageFormatGroup: ImageFormatGroup.jpeg,
       );
       await controller.initialize();
       cameraController = controller;
+      _cameraDiagonalFovDeg = await resolveCameraDiagonalFovDeg(back);
+      await _unlockCameraAeAf();
       state = state.copyWith(
         cameraReady: true,
         cameraError: null,
@@ -368,6 +440,8 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     state = state.copyWith(source: source);
     if (source == CaptureSource.camera && !(cameraController?.value.isInitialized ?? false)) {
       initCamera();
+    } else if (source != CaptureSource.camera) {
+      _prewarmDemo(source);
     }
   }
 
@@ -443,6 +517,26 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
 
     state = state.copyWith(yaw: yaw, pitch: pitch, roll: roll);
     _applyGravityAttitude(blend: 0.12);
+    _updateAttitudeRate();
+  }
+
+  void _updateAttitudeRate() {
+    final now = DateTime.now();
+    final prevTs = _rateTs;
+    final prevYaw = _rateYaw;
+    final prevPitch = _ratePitch;
+    _rateTs = now;
+    _rateYaw = state.yaw;
+    _ratePitch = state.pitch;
+    if (prevTs == null || prevYaw == null || prevPitch == null) {
+      _attitudeRateDps = 0;
+      return;
+    }
+    final dt = now.difference(prevTs).inMicroseconds / 1e6;
+    if (dt <= 0 || dt > 0.25) return;
+    final dy = normalizeDeg180(state.yaw - prevYaw);
+    final dp = state.pitch - prevPitch;
+    _attitudeRateDps = math.sqrt(dy * dy + dp * dp) / dt;
   }
 
   void _applyGravityAttitude({required double blend}) {
@@ -549,12 +643,7 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
       final preset = room.demoSource == CaptureSource.camera
           ? CaptureSource.sunset
           : room.demoSource;
-      bytes = _demoCache[preset];
-      if (bytes == null) {
-        final generated = await compute(_generateDemoJpeg, preset);
-        _demoCache[preset] = generated;
-        bytes = generated;
-      }
+      bytes = await _loadDemoJpeg(preset);
     }
 
     state = state.copyWith(
@@ -576,9 +665,14 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
   Future<void> addHotspotAtCurrentView({
     required String targetRoomId,
     String? label,
+    double? yaw,
+    double? pitch,
+    String? fromRoomId,
   }) async {
     final tour = state.tour;
-    final current = state.activeRoom;
+    final current = fromRoomId != null
+        ? tour?.findRoom(fromRoomId)
+        : state.activeRoom;
     if (tour == null || current == null) return;
     final target = tour.findRoom(targetRoomId);
     if (target == null) return;
@@ -586,8 +680,8 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     final hs = VrHotspot(
       id: _uuid.v4(),
       targetRoomId: targetRoomId,
-      yaw: state.yaw,
-      pitch: state.pitch,
+      yaw: yaw ?? state.yaw,
+      pitch: pitch ?? state.pitch,
       label: label ?? target.name,
     );
     final updatedRooms = tour.rooms.map((r) {
@@ -600,9 +694,11 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     showToast('已添加前往「${target.name}」的跳转热点');
   }
 
-  Future<void> deleteHotspot(String hotspotId) async {
+  Future<void> deleteHotspot(String hotspotId, {String? fromRoomId}) async {
     final tour = state.tour;
-    final current = state.activeRoom;
+    final current = fromRoomId != null
+        ? tour?.findRoom(fromRoomId)
+        : state.activeRoom;
     if (tour == null || current == null) return;
     final updatedRooms = tour.rooms.map((r) {
       if (r.id != current.id) return r;
@@ -679,14 +775,65 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     showToast('已新增「$name」并加入 3D 户型');
   }
 
+  /// Lightweight sync from the embedded three.js viewer when the user switches
+  /// scenes inside the viewer itself. Never reloads bytes or resets the camera.
+  void syncViewerScene(String sceneId, {double? yaw, double? pitch}) {
+    final newYaw = yaw ?? state.yaw;
+    final newPitch = pitch ?? state.pitch;
+    final tour = state.tour;
+    if (tour != null) {
+      for (final room in tour.rooms) {
+        if (room.id == sceneId) {
+          if (state.activeRoomId == room.id) return;
+          String? workId;
+          for (final w in state.gallery) {
+            if (w.id == room.workId) workId = w.id;
+          }
+          state = state.copyWith(
+            activeRoomId: room.id,
+            activeWorkId: workId,
+            activeDemoSource: room.demoSource,
+            yaw: newYaw,
+            pitch: newPitch,
+          );
+          return;
+        }
+      }
+    }
+    if (sceneId.startsWith('work:')) {
+      final id = sceneId.substring(5);
+      for (final w in state.gallery) {
+        if (w.id == id) {
+          if (state.activeWorkId == id) return;
+          state = state.copyWith(
+            activeWorkId: id,
+            activeDemoSource: CaptureSource.camera,
+            yaw: newYaw,
+            pitch: newPitch,
+          );
+          return;
+        }
+      }
+    } else if (sceneId.startsWith('demo:')) {
+      final name = sceneId.substring(5);
+      for (final src in CaptureSource.values) {
+        if (src.name == name) {
+          if (state.activeWorkId == null && state.activeDemoSource == src) return;
+          state = state.copyWith(
+            activeWorkId: null,
+            activeDemoSource: src,
+            yaw: newYaw,
+            pitch: newPitch,
+          );
+          return;
+        }
+      }
+    }
+  }
+
   Future<void> loadDemoScene(CaptureSource preset) async {
     final normalized = preset == CaptureSource.camera ? CaptureSource.sunset : preset;
-    var bytes = _demoCache[normalized];
-    if (bytes == null) {
-      final generated = await compute(_generateDemoJpeg, normalized);
-      _demoCache[normalized] = generated;
-      bytes = generated;
-    }
+    final bytes = await _loadDemoJpeg(normalized);
     state = state.copyWith(
       mode: AppMode.preview,
       activeWorkId: null,
@@ -698,6 +845,30 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
       pitch: 0.0,
       fov: PanoConstants.defaultFov,
     );
+  }
+
+  /// JPEG bytes of the bundled real-photo demo panorama for [preset].
+  Future<Uint8List> _loadDemoJpeg(CaptureSource preset) =>
+      loadDemoPanoJpeg(preset);
+
+  /// Decoded RGBA equirect used to render demo capture frames.
+  Future<_DemoEquirect?> _loadDemoEquirect(CaptureSource preset) async {
+    final normalized =
+        preset == CaptureSource.camera ? CaptureSource.sunset : preset;
+    final cached = _demoEquirect[normalized];
+    if (cached != null) return cached;
+    final jpeg = await _loadDemoJpeg(normalized);
+    final decoded = await compute(_decodeDemoEquirect, jpeg);
+    if (decoded == null) return null;
+    _demoEquirect[normalized] = decoded;
+    return decoded;
+  }
+
+  void _prewarmDemo(CaptureSource preset) {
+    final normalized =
+        preset == CaptureSource.camera ? CaptureSource.sunset : preset;
+    if (_demoEquirect.containsKey(normalized)) return;
+    unawaited(_loadDemoEquirect(normalized).catchError((_) => null));
   }
 
   void nudgeAttitude({double dYaw = 0, double dPitch = 0}) {
@@ -714,9 +885,10 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
   }
 
   void resetCapture() {
-    stitcher.reset();
+    unawaited(_resetStitcher());
+    unawaited(_unlockCameraAeAf());
     state = state.copyWith(
-      points: createStandard14Points(),
+      points: createVrCapturePoints(),
       lockProgress: 0,
       lockedTargetId: null,
       nearestGuideText: null,
@@ -747,24 +919,45 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     );
   }
 
-  /// Start a VR space capture (8x3 = 24 directions) from the current view.
-  void startVrCapture({double yawOffsetDeg = 0}) {
+  /// Start a VR space capture (24 directions + zenith/nadir) from the current view.
+  ///
+  /// When [compassHeadingDeg] is supplied the panorama longitude 0° is anchored
+  /// to that measured world heading, so H-01 matches the direction the phone
+  /// was facing when capture started. Returns `false` when no camera is ready.
+  bool startVrCapture({
+    double yawOffsetDeg = 0,
+    double? compassHeadingDeg,
+  }) {
+    if (state.source != CaptureSource.camera ||
+        !state.cameraReady ||
+        !(cameraController?.value.isInitialized ?? false)) {
+      showToast('需要可用的后置相机才能开始空间采集');
+      return false;
+    }
     _resetCaptureMatrix(yawOffsetDeg: yawOffsetDeg, vrLayout: true);
+    final hasCompass =
+        compassHeadingDeg != null && compassHeadingDeg.isFinite;
     state = state.copyWith(
       mode: AppMode.capture,
-      roll: state.gyroEnabled ? state.roll : 0,
+      gyroEnabled: true,
+      yaw: hasCompass ? normalizeDeg360(yawOffsetDeg) : state.yaw,
+      pitch: 0,
+      roll: 0,
+      points: state.points,
     );
+    _recalibrateAttitude(keepYaw: true);
     showToast('开始采集 · 保持机位不动并缓慢转动');
+    return true;
   }
 
   void _resetCaptureMatrix({double yawOffsetDeg = 0, bool vrLayout = false}) {
-    stitcher.reset();
+    unawaited(_resetStitcher());
+    unawaited(_unlockCameraAeAf());
     _lockStart = null;
     _aligningId = null;
+    _capturing = false;
     state = state.copyWith(
-      points: vrLayout
-          ? createVr24Points(yawOffsetDeg: yawOffsetDeg)
-          : createStandard14Points(yawOffsetDeg: yawOffsetDeg),
+      points: createVrCapturePoints(yawOffsetDeg: yawOffsetDeg),
       lockProgress: 0,
       lockedTargetId: null,
       nearestGuideText: null,
@@ -818,19 +1011,7 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     }
   }
 
-  CapturePoint? findNearestUncaptured() {
-    CapturePoint? best;
-    var bestAng = 1e9;
-    for (final p in state.points) {
-      if (p.captured) continue;
-      final ang = sphericalAngleDeg(state.yaw, state.pitch, p.yaw, p.pitch);
-      if (ang < bestAng) {
-        bestAng = ang;
-        best = p;
-      }
-    }
-    return best;
-  }
+  CapturePoint? findNearestUncaptured() => state.nearestUncaptured;
 
   void _onTick() {
     if (state.mode == AppMode.preview && state.autoRotate && !_userDragging) {
@@ -838,8 +1019,9 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     }
 
     if (state.mode != AppMode.capture) return;
+    if (_capturing) return;
 
-    final nearest = findNearestUncaptured();
+    final nearest = state.nearestUncaptured;
     String? guide;
     if (nearest != null) {
       final ang = sphericalAngleDeg(state.yaw, state.pitch, nearest.yaw, nearest.pitch);
@@ -864,8 +1046,9 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     }
 
     final ang = sphericalAngleDeg(state.yaw, state.pitch, nearest.yaw, nearest.pitch);
-    final levelOk = state.roll.abs() <= PanoConstants.rollWarnDeg;
-    if (ang <= PanoConstants.alignThresholdDeg && levelOk) {
+    final levelOk = state.rollLevelOk;
+    final stable = _attitudeRateDps <= PanoConstants.autoLockStableRateDps;
+    if (ang <= PanoConstants.alignThresholdDeg && levelOk && stable) {
       if (_aligningId != nearest.id) {
         _aligningId = nearest.id;
         _lockStart = DateTime.now();
@@ -899,13 +1082,13 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
       setMode(AppMode.capture);
       return;
     }
-    final nearest = findNearestUncaptured();
+    final nearest = state.nearestUncaptured;
     if (nearest == null) {
       showToast('全部点位已捕捉，可点击合成预览');
       return;
     }
     final ang = sphericalAngleDeg(state.yaw, state.pitch, nearest.yaw, nearest.pitch);
-    if (ang > PanoConstants.alignThresholdDeg * 1.6) {
+    if (ang > PanoConstants.shutterAlignDeg) {
       showToast('请先对准 ${nearest.id}');
       return;
     }
@@ -913,129 +1096,283 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
   }
 
   Future<void> capturePoint(CapturePoint point) async {
-    if (point.captured) return;
+    if (point.captured || _capturing) return;
+    _capturing = true;
     _triggerFlash();
+    final useCamera = state.source == CaptureSource.camera &&
+        (cameraController?.value.isInitialized ?? false);
+    // Attitude at the instant the shutter fires; the gyro keeps moving while
+    // the JPEG is written, so the shutter-time reading is the best seed.
+    final shutterYaw = state.yaw;
+    final shutterPitch = state.pitch;
+    final shutterRoll = state.roll;
+    final isFirstFrame = _frameCount == 0;
 
-    img.Image? frame;
+    var capturedOk = false;
     try {
-      if (state.source == CaptureSource.camera &&
-          (cameraController?.value.isInitialized ?? false)) {
+      if (useCamera) {
         final file = await cameraController!.takePicture();
         final bytes = await File(file.path).readAsBytes();
-        frame = img.decodeImage(bytes);
         try {
           await File(file.path).delete();
         } catch (_) {}
-      } else {
-        final preset = state.source == CaptureSource.camera
-            ? CaptureSource.sunset
-            : state.source;
-        final full = generateProceduralEquirectangular(preset, width: 1024, height: 512);
-        // Crop a FOV-like patch around current attitude for demo sources.
-        final cx = (normalizeDeg360(point.yaw) / 360 * full.width).round();
-        final cy = ((90 - point.pitch) / 180 * full.height).round();
-        final pw = full.width ~/ 5;
-        final ph = full.height ~/ 3;
-        frame = img.copyCrop(
-          full,
-          x: (cx - pw ~/ 2).clamp(0, full.width - pw),
-          y: (cy - ph ~/ 2).clamp(0, full.height - ph),
-          width: pw,
-          height: ph,
+        final decoded = await decodeCameraFrame(bytes, targetWidth: 1600);
+        if (decoded == null) {
+          showToast('无法解码图像帧');
+          return;
+        }
+        await _projectRgba(
+          rgba: decoded.rgba,
+          imageWidth: decoded.width,
+          imageHeight: decoded.height,
+          yawDeg: shutterYaw,
+          pitchDeg: shutterPitch,
+          rollDeg: shutterRoll,
+          altYawDeg: isFirstFrame ? null : point.yaw,
         );
+        if (isFirstFrame) {
+          await _lockCameraAeAf();
+        }
+        capturedOk = true;
+      } else {
+        capturedOk = await _projectDemoPoint(point, anchor: isFirstFrame);
       }
     } catch (e) {
       showToast('捕捉失败: $e');
-      return;
+    } finally {
+      _capturing = false;
     }
-
-    if (frame == null) {
-      showToast('无法解码图像帧');
-      return;
-    }
-
-    stitcher.projectFrame(
-      frame,
-      yawDeg: point.yaw,
-      pitchDeg: point.pitch,
-      rollDeg: state.source == CaptureSource.camera ? state.roll : 0,
-    );
+    if (!capturedOk) return;
 
     final updated = state.points
         .map((e) => e.id == point.id ? e.copyWith(captured: true) : e)
         .toList();
     state = state.copyWith(points: updated);
-    showToast('已捕捉 ${point.id}（${state.capturedCount}/14）');
+    showToast('已捕捉 ${point.id}（${state.capturedCount}/${state.points.length}）');
   }
 
-  Future<void> instantFullStitch() async {
-    _triggerFlash();
+  /// Demo capture: renders a rectilinear photo frame of the bundled real
+  /// panorama toward [point], with hand-held jitter / auto-exposure drift on
+  /// every frame after the anchor, then feeds it to the real stitcher.
+  Future<bool> _projectDemoPoint(CapturePoint point, {required bool anchor}) {
+    return _projectDemoFrame(
+      yawDeg: point.yaw,
+      pitchDeg: point.pitch,
+      seed: point.id.hashCode,
+      anchor: anchor,
+    );
+  }
+
+  Future<bool> _projectDemoFrame({
+    required double yawDeg,
+    required double pitchDeg,
+    required int seed,
+    bool anchor = false,
+  }) async {
     final preset = state.source == CaptureSource.camera
         ? CaptureSource.sunset
         : state.source;
-    state = state.copyWith(isStitching: true);
-    final fullBytes = await compute(_generateDemoJpeg, preset);
-    _demoCache[preset] = fullBytes;
-    final full = img.decodeJpg(fullBytes);
-    if (full != null) {
-      stitcher.buffer = full;
+    final equirect = await _loadDemoEquirect(preset);
+    if (equirect == null) {
+      showToast('演示素材加载失败');
+      return false;
     }
-    final updated = state.points.map((e) => e.copyWith(captured: true)).toList();
-    final work = await _persistWork(
-      bytes: fullBytes,
-      title: '${preset.label} · 一键全景',
-      source: preset.name,
-      width: 2048,
-      height: 1024,
+    _demoFrameCounter++;
+    final rnd = math.Random(seed ^ (_demoFrameCounter * 7919));
+    final jitterYaw = anchor ? 0.0 : (rnd.nextDouble() * 2 - 1) * 1.6;
+    final jitterPitch = anchor ? 0.0 : (rnd.nextDouble() * 2 - 1) * 1.2;
+    final roll = anchor ? 0.0 : (rnd.nextDouble() * 2 - 1) * 2.0;
+    final gain = anchor ? 1.0 : 0.92 + rnd.nextDouble() * 0.14;
+    final offset = anchor ? 0.0 : (rnd.nextDouble() * 2 - 1) * 4.0;
+    // Portrait 3:4 frame, like a phone held upright (vertical FOV ≈ 67.8°).
+    const fw = 960;
+    const fh = 1280;
+    final rgba = await compute(
+      _renderDemoFrameRgba,
+      _DemoFrameJob(
+        equirect: equirect,
+        yawDeg: yawDeg + jitterYaw,
+        pitchDeg: pitchDeg + jitterPitch,
+        rollDeg: roll,
+        width: fw,
+        height: fh,
+        exposureGain: gain,
+        exposureOffset: offset,
+        noiseSeed: 500 + _demoFrameCounter,
+        noiseAmount: anchor ? 0 : 3,
+      ),
     );
-    state = state.copyWith(
-      points: updated,
-      isStitching: false,
-      mode: AppMode.preview,
-      previewBytes: fullBytes,
-      activeWorkId: work.id,
-      activeDemoSource: preset,
-      activePreviewWidth: 2048,
-      activePreviewHeight: 1024,
-      yaw: 180.0,
-      pitch: 0.0,
-      fov: PanoConstants.defaultFov,
-      gallery: [work, ...state.gallery.where((e) => e.id != work.id)],
+    await _projectRgba(
+      rgba: rgba,
+      imageWidth: fw,
+      imageHeight: fh,
+      yawDeg: yawDeg,
+      pitchDeg: pitchDeg,
+      rollDeg: 0,
+      diagonalFovDeg: PanoConstants.cameraDiagonalFovDeg,
     );
-    showToast('全景合成完成！支持惯性拖拽、双指缩放与小行星视角');
+    return true;
   }
 
-  Future<void> completeStitching({String? titlePrefix}) async {
-    if (state.capturedCount == 0 && titlePrefix == null) {
-      showToast('请先捕捉至少一个点位');
+  /// Closes leftover polar caps of a demo capture when coverage is still
+  /// short of a full sphere after the 26 guided frames.
+  Future<void> _fillDemoPoles(CaptureSource source) async {
+    if (await _coverageRatio() >= 0.995) return;
+    await _projectDemoFrame(yawDeg: 0, pitchDeg: 90, seed: 9001);
+    await _projectDemoFrame(yawDeg: 0, pitchDeg: -90, seed: 9002);
+  }
+
+  Future<void> instantFullStitch() async {
+    if (state.isStitching) return;
+    _triggerFlash();
+    final isCamera = state.source == CaptureSource.camera;
+    if (isCamera && _frameCount == 0) {
+      showToast('一键全景仅支持演示场景，请用相机逐个点位拍摄');
       return;
     }
     state = state.copyWith(isStitching: true);
-    await Future<void>.delayed(const Duration(milliseconds: 600));
+    try {
+      if (!isCamera) {
+        final pending = state.points.where((e) => !e.captured).toList();
+        for (final p in pending) {
+          final ok =
+              await _projectDemoPoint(p, anchor: _frameCount == 0);
+          if (!ok) {
+            state = state.copyWith(isStitching: false);
+            return;
+          }
+          final updated = state.points
+              .map((e) => e.id == p.id ? e.copyWith(captured: true) : e)
+              .toList();
+          state = state.copyWith(points: updated);
+        }
+      }
+      final preset = isCamera ? CaptureSource.sunset : state.source;
+      final result = await _stitchAndPersist(
+        title: '${preset.label} · 一键全景',
+        source: isCamera ? CaptureSource.sunset.name : state.source.name,
+      );
+      state = state.copyWith(
+        isStitching: false,
+        mode: AppMode.preview,
+        previewBytes: result.bytes,
+        activeWorkId: result.work.id,
+        activeDemoSource: preset,
+        activePreviewWidth: _stitchWidth,
+        activePreviewHeight: _stitchHeight,
+        yaw: 180.0,
+        pitch: 0.0,
+        fov: PanoConstants.defaultFov,
+        gallery: [
+          result.work,
+          ...state.gallery.where((e) => e.id != result.work.id),
+        ],
+      );
+      showToast('全景合成完成！支持惯性拖拽、双指缩放与小行星视角');
+    } catch (e) {
+      state = state.copyWith(isStitching: false);
+      showToast('全景合成失败：$e');
+    }
+  }
 
-    final bytes = stitcher.encodeJpeg(quality: 90);
+  Future<PanoWork?> completeStitching({
+    String? titlePrefix,
+    bool allowPartial = false,
+  }) async {
+    if (state.isStitching) return null;
+    if (_frameCount == 0) {
+      showToast('请先捕捉至少一个点位');
+      return null;
+    }
+    if (!allowPartial && state.capturedCount < state.points.length) {
+      showToast('请拍完全部 ${state.points.length} 个方向后再合成');
+      return null;
+    }
+    final coverage = await _coverageRatio();
+    if (!allowPartial && coverage < PanoConstants.minStitchCoverage) {
+      showToast('球面覆盖不足，请补拍天顶、地面或缺失方向');
+      return null;
+    }
+    state = state.copyWith(isStitching: true);
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      final count = _frameCount;
+      final result = await _stitchAndPersist(
+        title: titlePrefix ??
+            '$count点实景全景 (${DateTime.now().toString().substring(11, 16)})',
+        source: state.source.name,
+      );
+      state = state.copyWith(
+        isStitching: false,
+        mode: AppMode.preview,
+        previewBytes: result.bytes,
+        activeWorkId: result.work.id,
+        activePreviewWidth: _stitchWidth,
+        activePreviewHeight: _stitchHeight,
+        yaw: 180.0,
+        pitch: 0.0,
+        fov: PanoConstants.defaultFov,
+        gallery: [
+          result.work,
+          ...state.gallery.where((e) => e.id != result.work.id),
+        ],
+      );
+      showToast('全景合成完成！支持惯性拖拽、双指缩放与小行星视角');
+      return result.work;
+    } catch (e) {
+      state = state.copyWith(isStitching: false);
+      showToast('全景合成失败：$e');
+      return null;
+    }
+  }
+
+  /// Fills uncovered pixels, encodes the equirect on a background isolate and
+  /// saves the work into the gallery.
+  Future<({PanoWork work, Uint8List bytes})> _stitchAndPersist({
+    required String title,
+    required String source,
+    int quality = 90,
+  }) async {
+    if (source != CaptureSource.camera.name && source != 'import') {
+      await _fillDemoPoles(state.source);
+    }
+    final width = _stitchWidth;
+    final height = _stitchHeight;
+    final bytes = await _fillAndEncodeJpeg(quality: quality);
     final work = await _persistWork(
       bytes: bytes,
-      title: titlePrefix ??
-          '14点实景全景 (${DateTime.now().toString().substring(11, 16)})',
-      source: state.source.name,
-      width: stitcher.width,
-      height: stitcher.height,
+      title: title,
+      source: source,
+      width: width,
+      height: height,
     );
+    return (work: work, bytes: bytes);
+  }
 
-    state = state.copyWith(
-      isStitching: false,
-      mode: AppMode.preview,
-      previewBytes: bytes,
-      activeWorkId: work.id,
-      activePreviewWidth: stitcher.width,
-      activePreviewHeight: stitcher.height,
-      yaw: 180.0,
-      pitch: 0.0,
-      fov: PanoConstants.defaultFov,
-      gallery: [work, ...state.gallery.where((e) => e.id != work.id)],
-    );
-    showToast('全景合成完成！支持惯性拖拽、双指缩放与小行星视角');
+  Future<Uint8List?> _makeThumbnail(Uint8List jpeg, {int width = 320}) async {
+    try {
+      final codec = await ui.instantiateImageCodec(jpeg, targetWidth: width);
+      final frame = await codec.getNextFrame();
+      final image = frame.image;
+      final w = image.width;
+      final h = image.height;
+      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      image.dispose();
+      codec.dispose();
+      if (data == null) return null;
+      final rgba = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+      final thumb = img.Image.fromBytes(
+        width: w,
+        height: h,
+        bytes: rgba.buffer,
+        bytesOffset: rgba.offsetInBytes,
+        numChannels: 4,
+        order: img.ChannelOrder.rgba,
+      );
+      return Uint8List.fromList(img.encodeJpg(thumb, quality: 82));
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<PanoWork> _persistWork({
@@ -1052,13 +1389,8 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     final thumbPath = p.join(thumbsDir, '$id.jpg');
     await File(imagePath).writeAsBytes(bytes);
 
-    final decoded = img.decodeImage(bytes);
-    if (decoded != null) {
-      final thumb = img.copyResize(decoded, width: 320);
-      await File(thumbPath).writeAsBytes(img.encodeJpg(thumb, quality: 80));
-    } else {
-      await File(thumbPath).writeAsBytes(bytes);
-    }
+    final thumb = await _makeThumbnail(bytes);
+    await File(thumbPath).writeAsBytes(thumb ?? bytes);
 
     final work = PanoWork(
       id: id,
@@ -1369,11 +1701,176 @@ class PanoSessionNotifier extends StateNotifier<PanoSessionState> {
     _flashTimer?.cancel();
     _stopSensors();
     cameraController?.dispose();
+    unawaited(_worker?.dispose() ?? Future<void>.value());
     super.dispose();
+  }
+
+  int get _frameCount => _worker?.frameCount ?? stitcher.frameCount;
+  int get _stitchWidth => _worker?.width ?? stitcher.width;
+  int get _stitchHeight => _worker?.height ?? stitcher.height;
+
+  Future<void> _resetStitcher() async {
+    stitcher.reset();
+    final worker = _worker;
+    if (worker != null) {
+      await worker.reset();
+    }
+  }
+
+  Future<double> _coverageRatio() async {
+    final worker = _worker;
+    if (worker != null) return worker.refreshCoverage();
+    return stitcher.coverageRatio;
+  }
+
+  Future<void> _projectRgba({
+    required Uint8List rgba,
+    required int imageWidth,
+    required int imageHeight,
+    required double yawDeg,
+    required double pitchDeg,
+    double rollDeg = 0,
+    double? altYawDeg,
+    double? diagonalFovDeg,
+  }) async {
+    final fov = diagonalFovDeg ?? _cameraDiagonalFovDeg;
+    final worker = _worker;
+    if (worker != null) {
+      await worker.projectRgba(
+        rgba: rgba,
+        imageWidth: imageWidth,
+        imageHeight: imageHeight,
+        yawDeg: yawDeg,
+        pitchDeg: pitchDeg,
+        rollDeg: rollDeg,
+        altYawDeg: altYawDeg,
+        diagonalFovDeg: fov,
+      );
+      return;
+    }
+    stitcher.projectRgba(
+      rgba: rgba,
+      imageWidth: imageWidth,
+      imageHeight: imageHeight,
+      yawDeg: yawDeg,
+      pitchDeg: pitchDeg,
+      rollDeg: rollDeg,
+      altYawDeg: altYawDeg,
+      diagonalFovDeg: fov,
+    );
+  }
+
+  Future<Uint8List> _fillAndEncodeJpeg({int quality = 90}) async {
+    final worker = _worker;
+    if (worker != null) {
+      return worker.fillAndEncodeJpeg(quality: quality);
+    }
+    stitcher.fillHoles();
+    final rgba = stitcher.snapshotRgba();
+    return compute(
+      encodeEquirectJpeg,
+      (rgba, stitcher.width, stitcher.height, quality),
+    );
+  }
+
+  Future<void> _lockCameraAeAf() async {
+    final controller = cameraController;
+    if (controller == null || !controller.value.isInitialized) return;
+    try {
+      await controller.setExposureMode(ExposureMode.locked);
+      await controller.setFocusMode(FocusMode.locked);
+      _cameraAeAfLocked = true;
+    } catch (_) {
+      _cameraAeAfLocked = false;
+    }
+  }
+
+  Future<void> _unlockCameraAeAf() async {
+    final controller = cameraController;
+    if (controller == null || !controller.value.isInitialized) {
+      _cameraAeAfLocked = false;
+      return;
+    }
+    if (!_cameraAeAfLocked) return;
+    try {
+      await controller.setExposureMode(ExposureMode.auto);
+      await controller.setFocusMode(FocusMode.auto);
+    } catch (_) {}
+    _cameraAeAfLocked = false;
   }
 }
 
-Uint8List _generateDemoJpeg(CaptureSource preset) {
-  final full = generateProceduralEquirectangular(preset, width: 2048, height: 1024);
-  return Uint8List.fromList(img.encodeJpg(full, quality: 92));
+_DemoEquirect? _decodeDemoEquirect(Uint8List jpeg) {
+  final decoded = img.decodeJpg(jpeg);
+  if (decoded == null) return null;
+  return _DemoEquirect(
+    rgba: decoded.getBytes(order: img.ChannelOrder.rgba),
+    width: decoded.width,
+    height: decoded.height,
+  );
 }
+
+Uint8List _renderDemoFrameRgba(_DemoFrameJob job) {
+  final eq = job.equirect;
+  final equirect = img.Image.fromBytes(
+    width: eq.width,
+    height: eq.height,
+    bytes: eq.rgba.buffer,
+    bytesOffset: eq.rgba.offsetInBytes,
+    numChannels: 4,
+    order: img.ChannelOrder.rgba,
+  );
+  final frame = renderPerspectiveFrame(
+    equirect,
+    yawDeg: job.yawDeg,
+    pitchDeg: job.pitchDeg,
+    rollDeg: job.rollDeg,
+    diagonalFovDeg: PanoConstants.cameraDiagonalFovDeg,
+    width: job.width,
+    height: job.height,
+    exposureGain: job.exposureGain,
+    exposureOffset: job.exposureOffset,
+    noiseSeed: job.noiseSeed,
+    noiseAmount: job.noiseAmount,
+  );
+  return frame.getBytes(order: img.ChannelOrder.rgba);
+}
+
+class _DemoEquirect {
+  const _DemoEquirect({
+    required this.rgba,
+    required this.width,
+    required this.height,
+  });
+
+  final Uint8List rgba;
+  final int width;
+  final int height;
+}
+
+class _DemoFrameJob {
+  const _DemoFrameJob({
+    required this.equirect,
+    required this.yawDeg,
+    required this.pitchDeg,
+    required this.rollDeg,
+    required this.width,
+    required this.height,
+    required this.exposureGain,
+    required this.exposureOffset,
+    required this.noiseSeed,
+    required this.noiseAmount,
+  });
+
+  final _DemoEquirect equirect;
+  final double yawDeg;
+  final double pitchDeg;
+  final double rollDeg;
+  final int width;
+  final int height;
+  final double exposureGain;
+  final double exposureOffset;
+  final int noiseSeed;
+  final int noiseAmount;
+}
+
